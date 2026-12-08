@@ -1,3 +1,9 @@
+oxen-storage-server (2.13.1-1~deb14) forky; urgency=medium
+
+  * Update session-deps for patched libzmq
+
+ -- Jason Rhinelander <jason@session.foundation>  Tue, 08 Dec 2026 12:11:48 -0400
+
 oxen-storage-server (2.13.0-1~deb14+1) forky; urgency=medium
 
   * Rebuild against current forky libraries

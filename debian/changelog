@@ -1,3 +1,10 @@
+oxen-storage-server (2.13.1-1~ubuntu2404) noble; urgency=medium
+
+  * CI: build binary-only, without an orig tarball
+  * Update session-deps for patched libzmq
+
+ -- Jason Rhinelander <jason@session.foundation>  Tue, 08 Dec 2026 12:11:56 -0400
+
 oxen-storage-server (2.13.0-1~ubuntu2404) noble; urgency=medium
 
   * UNRELEASED

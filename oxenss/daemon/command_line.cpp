@@ -278,12 +278,6 @@ parse_result parse_cli_args(int argc, char* argv[]) {
             "Skip the contacting of bootstrap seed nodes on startup (primarily for private node "
             "networks)");
     cli.add_option(
-               "--stats-access-key",
-               options.stats_access_keys,
-               "One or more public keys (x25519) that will be granted access to the "
-               "`get_stats` omq endpoint")
-            ->type_name("PUBKEY");
-    cli.add_option(
                "--admin-socket",
                options.admin_socket,
                "Path of a unix socket on which to accept local OxenMQ connections with full admin "

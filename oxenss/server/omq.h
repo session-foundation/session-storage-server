@@ -5,7 +5,6 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,9 +62,6 @@ class OMQ : public MQBase {
 
     void handle_get_stats(oxenmq::Message& message);
 
-    // Access pubkeys for the 'service' command category (for access stats & logs), in binary.
-    std::unordered_set<std::string> stats_access_keys_;
-
     // This is the path of the unix socket on which to accept local admin connections, or empty for
     // no socket.
     std::filesystem::path admin_socket_;
@@ -80,9 +76,7 @@ class OMQ : public MQBase {
     void connect_oxend(const oxenmq::address& oxend_rpc, const std::function<bool()>& keep_going);
 
   public:
-    OMQ(const crypto::x25519_keypair& keys,
-        std::span<const crypto::x25519_pubkey> stats_access_keys,
-        std::filesystem::path admin_socket);
+    OMQ(const crypto::x25519_keypair& keys, std::filesystem::path admin_socket);
 
     // Initialize oxenmq: connects to oxend, loads the initial state from it, then starts the
     // oxenmq listener, and the admin socket listener if one is configured.  Blocks until done;

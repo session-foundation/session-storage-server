@@ -180,18 +180,12 @@ void OMQ::handle_sn_storage_cc(oxenmq::Message& message) {
                 "Unknown forwarded command {}"_format(method));
 }
 
-OMQ::OMQ(
-        const crypto::x25519_keypair& keys,
-        std::span<const crypto::x25519_pubkey> stats_access_keys,
-        std::filesystem::path admin_socket) :
+OMQ::OMQ(const crypto::x25519_keypair& keys, std::filesystem::path admin_socket) :
         omq_{std::string{keys.pub.view()},
              std::string{keys.sec.view()},
              /*service_node=*/true,
              /*sn_lookup=*/[this](auto pk) { return peer_lookup(pk); }},
         admin_socket_{std::move(admin_socket)} {
-    for (const auto& key : stats_access_keys)
-        stats_access_keys_.emplace(key.view());
-
     // clang-format off
 
     // Endpoints invoked by other SNs
@@ -219,8 +213,8 @@ OMQ::OMQ(
     // category.  This goes away with the oxenmq listener.
     omq_.add_category("bulkdata_omq", oxenmq::AuthLevel::basic, 1 /*reserved threads*/, 1000 /*max queue*/);
 
-    // The commands in this category can be invoked by admin connections, which means the configured
-    // stats access keys and anything that connects to the admin socket.
+    // The commands in this category can be invoked by admin connections, which means anything that
+    // connects to the admin socket.
     omq_.add_category("service", oxenmq::AuthLevel::admin)
         .add_request_command("get_stats", [this](auto& m) { handle_get_stats(m); })
         ;
@@ -394,13 +388,11 @@ void OMQ::init(
     listen(fmt::format("tcp://0.0.0.0:{}", port),
            /*curve=*/true,
            // Nothing but other service nodes has any use for this listener (clients reach us over
-           // HTTPS or QUIC), so a connection from any other key is refused outright, except for
-           // the configured stats access keys.  oxenmq decides `sn` by looking up the connecting
-           // key in the active SN list that Contacts keeps current, which is already populated
-           // from oxend by the time we start listening.
-           [this](std::string_view /*addr*/, std::string_view pk, bool sn) {
-               if (stats_access_keys_.contains(std::string{pk}))
-                   return oxenmq::AuthLevel::admin;
+           // HTTPS or QUIC, and local admin access is through the admin socket), so a connection
+           // from any other key is refused outright.  oxenmq decides `sn` by looking up the
+           // connecting key in the active SN list that Contacts keeps current, which is already
+           // populated from oxend by the time we start listening.
+           [](std::string_view /*addr*/, std::string_view /*pk*/, bool sn) {
                return sn ? oxenmq::AuthLevel::none : oxenmq::AuthLevel::denied;
            });
 

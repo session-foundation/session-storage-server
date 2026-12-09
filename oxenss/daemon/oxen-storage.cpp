@@ -292,11 +292,9 @@ int main(int argc, char* argv[]) {
 
         keepalive.status("Waiting for oxend and the initial service node list");
         oxenmq_server.init(
-                &service_node,
-                &request_handler,
-                &rate_limiter,
-                oxenmq::address{options.oxend_omq_rpc},
-                [] { return signalled == 0; });
+                &service_node, &request_handler, oxenmq::address{options.oxend_omq_rpc}, [] {
+                    return signalled == 0;
+                });
 
         keepalive.status("Starting listeners");
         quic->startup_endpoint();

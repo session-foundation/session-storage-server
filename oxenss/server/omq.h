@@ -17,7 +17,6 @@ namespace oxenss {
 
 namespace rpc {
     class RequestHandler;
-    class RateLimiter;
     struct OnionRequestMetadata;
     struct Response;
 }  // namespace rpc
@@ -55,26 +54,11 @@ class OMQ : public MQBase {
     // sn.ping - sent by SNs to ping each other.
     void handle_ping(oxenmq::Message& message);
 
-    /// storage.(whatever) -- client request handling.  These reply with [BODY] on success or
-    /// [CODE, BODY] on failure (where BODY typically is some sort of error message).
-    ///
-    /// The return value is either:
-    /// [VALUE] for a successful response
-    /// [ERRCODE, VALUE] for a failure.
-    ///
-    /// Successful responses will generally return VALUE as json, if the request was json (or
-    /// empty), or a bt-encoded dict if the request was bt-encoded.  Note that base64-encoded
-    /// values for json responses are raw byte values (*not* base64-encoded) when returning a
-    /// bt-encoded value.
-    ///
-    /// Failure responses are an HTTP error number and a plain text failure string.
-    ///
-    /// `forwarded` is set if this request was forwarded from another swarm member rather than
-    /// being direct from the client; the request is handled identically except that these
-    /// forwarded requests are not-reforwarded again, and the method name is prepended on the
-    /// argument list.
-    void handle_client_request(
-            std::string_view method, oxenmq::Message& message, bool forwarded = false);
+    // Handles sn.storage_cc, which is a client request forwarded by a swarm member as two parts:
+    // the client method name and its request body.  Replies with [BODY] on success, or [CODE, BODY]
+    // on failure, where CODE is an HTTP status code and BODY is typically a plain-text error
+    // message. Forwarded requests are not forwarded again.
+    void handle_sn_storage_cc(oxenmq::Message& message);
 
     void handle_get_logs(oxenmq::Message& message);
 
@@ -98,7 +82,6 @@ class OMQ : public MQBase {
     void init(
             snode::ServiceNode* sn,
             rpc::RequestHandler* rh,
-            rpc::RateLimiter* rl,
             oxenmq::address oxend_rpc,
             const std::function<bool()>& keep_going);
 

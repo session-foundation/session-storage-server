@@ -60,8 +60,6 @@ class OMQ : public MQBase {
     // message. Forwarded requests are not forwarded again.
     void handle_sn_storage_cc(oxenmq::Message& message);
 
-    void handle_get_logs(oxenmq::Message& message);
-
     void handle_get_stats(oxenmq::Message& message);
 
     // Access pubkeys for the 'service' command category (for access stats & logs), in binary.

@@ -182,11 +182,13 @@ void OMQ::handle_sn_storage_cc(oxenmq::Message& message) {
 
 OMQ::OMQ(
         const crypto::x25519_keypair& keys,
-        std::span<const crypto::x25519_pubkey> stats_access_keys) :
+        std::span<const crypto::x25519_pubkey> stats_access_keys,
+        std::filesystem::path admin_socket) :
         omq_{std::string{keys.pub.view()},
              std::string{keys.sec.view()},
              /*service_node=*/true,
-             /*sn_lookup=*/[this](auto pk) { return peer_lookup(pk); }} {
+             /*sn_lookup=*/[this](auto pk) { return peer_lookup(pk); }},
+        admin_socket_{std::move(admin_socket)} {
     for (const auto& key : stats_access_keys)
         stats_access_keys_.emplace(key.view());
 
@@ -217,7 +219,8 @@ OMQ::OMQ(
     // category.  This goes away with the oxenmq listener.
     omq_.add_category("bulkdata_omq", oxenmq::AuthLevel::basic, 1 /*reserved threads*/, 1000 /*max queue*/);
 
-    // Endpoints invokable by the configured stats access keys
+    // The commands in this category can be invoked by admin connections, which means the configured
+    // stats access keys and anything that connects to the admin socket.
     omq_.add_category("service", oxenmq::AuthLevel::admin)
         .add_request_command("get_stats", [this](auto& m) { handle_get_stats(m); })
         ;
@@ -386,43 +389,47 @@ void OMQ::init(
     // Block until we get a block update from oxend:
     service_node_->on_oxend_connected(keep_going);
 
-    // start omq listener
     const auto port = service_node_->own_address().omq_quic_port;
     log::info(logcat, "Starting listening for OxenMQ connections on port {}", port);
-    auto omq_prom = std::make_shared<std::promise<void>>();
-    auto omq_future = omq_prom->get_future();
-    omq_.listen_curve(
-            fmt::format("tcp://0.0.0.0:{}", port),
-            // Nothing but other service nodes has any use for this listener (clients reach us over
-            // HTTPS or QUIC), so a connection from any other key is refused outright, except for
-            // the configured stats access keys.  oxenmq decides `sn` by looking up the connecting
-            // key in the active SN list that Contacts keeps current, which is already populated
-            // from oxend by the time we start listening.
-            [this](std::string_view /*addr*/, std::string_view pk, bool sn) {
-                if (stats_access_keys_.contains(std::string{pk}))
-                    return oxenmq::AuthLevel::admin;
-                return sn ? oxenmq::AuthLevel::none : oxenmq::AuthLevel::denied;
-            },
-            [prom = std::move(omq_prom)](bool listen_success) {
-                if (listen_success)
-                    prom->set_value();
-                else {
-                    try {
-                        throw std::runtime_error{""};
-                    } catch (...) {
-                        prom->set_exception(std::current_exception());
-                    }
-                }
-            });
-    try {
-        omq_future.get();
-    } catch (const std::runtime_error&) {
-        auto msg = fmt::format("OxenMQ server failed to bind to port {}", port);
-        log::critical(logcat, "{}", msg);
-        throw std::runtime_error{msg};
+    listen(fmt::format("tcp://0.0.0.0:{}", port),
+           /*curve=*/true,
+           // Nothing but other service nodes has any use for this listener (clients reach us over
+           // HTTPS or QUIC), so a connection from any other key is refused outright, except for
+           // the configured stats access keys.  oxenmq decides `sn` by looking up the connecting
+           // key in the active SN list that Contacts keeps current, which is already populated
+           // from oxend by the time we start listening.
+           [this](std::string_view /*addr*/, std::string_view pk, bool sn) {
+               if (stats_access_keys_.contains(std::string{pk}))
+                   return oxenmq::AuthLevel::admin;
+               return sn ? oxenmq::AuthLevel::none : oxenmq::AuthLevel::denied;
+           });
+
+    if (!admin_socket_.empty()) {
+        auto bind = "ipc://{}"_format(util::to_sv(admin_socket_.u8string()));
+        log::info(logcat, "Starting listening for OxenMQ admin connections on {}", bind);
+        // Every connection to the socket gets full admin access: who may connect is decided by
+        // the socket file's permissions.
+        listen(std::move(bind),
+               /*curve=*/false,
+               [](auto&&...) { return oxenmq::AuthLevel::admin; });
     }
 
     // The https server startup happens in main(), after we return
+}
+
+void OMQ::listen(std::string bind, bool curve, oxenmq::OxenMQ::AllowFunc allow) {
+    auto prom = std::make_shared<std::promise<bool>>();
+    auto fut = prom->get_future();
+    auto on_bind = [prom](bool success) { prom->set_value(success); };
+    if (curve)
+        omq_.listen_curve(bind, std::move(allow), std::move(on_bind));
+    else
+        omq_.listen_plain(bind, std::move(allow), std::move(on_bind));
+    if (!fut.get()) {
+        auto msg = "OxenMQ server failed to bind to {}"_format(bind);
+        log::critical(logcat, "{}", msg);
+        throw std::runtime_error{msg};
+    }
 }
 
 std::string OMQ::encode_onion_data(

@@ -98,7 +98,7 @@ struct test_node {
     uint16_t port;
 
     explicit test_node(server::HttpsBackend backend) :
-            omq{keys.x25519, {}},
+            omq{keys.x25519, {}, {}},
             sn{keys.legacy,
                snode::contact{
                        oxen::quic::ipv4{127, 0, 0, 1},

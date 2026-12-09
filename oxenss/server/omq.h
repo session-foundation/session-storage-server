@@ -2,6 +2,7 @@
 #include "mqbase.h"
 #include "../crypto/keys.h"
 
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -65,6 +66,14 @@ class OMQ : public MQBase {
     // Access pubkeys for the 'service' command category (for access stats & logs), in binary.
     std::unordered_set<std::string> stats_access_keys_;
 
+    // This is the path of the unix socket on which to accept local admin connections, or empty for
+    // no socket.
+    std::filesystem::path admin_socket_;
+
+    // Starts an oxenmq listener on `bind`, CURVE-encrypted or plain, and blocks until it is bound.
+    // Throws if the bind fails.
+    void listen(std::string bind, bool curve, oxenmq::OxenMQ::AllowFunc allow);
+
     // Connects (and blocks until connected) to oxend.  When this returns an oxend connection
     // will be available (and oxend_conn_ will be set to the connection id to reach it).  Throws
     // snode::startup_aborted if `keep_going` returns false while waiting.
@@ -72,11 +81,13 @@ class OMQ : public MQBase {
 
   public:
     OMQ(const crypto::x25519_keypair& keys,
-        std::span<const crypto::x25519_pubkey> stats_access_keys);
+        std::span<const crypto::x25519_pubkey> stats_access_keys,
+        std::filesystem::path admin_socket);
 
     // Initialize oxenmq: connects to oxend, loads the initial state from it, then starts the
-    // oxenmq listener.  Blocks until done; `keep_going` is polled while waiting on oxend and a
-    // false return aborts startup with snode::startup_aborted.
+    // oxenmq listener, and the admin socket listener if one is configured.  Blocks until done;
+    // `keep_going` is polled while waiting on oxend and a false return aborts startup with
+    // snode::startup_aborted.
     void init(
             snode::ServiceNode* sn,
             rpc::RequestHandler* rh,

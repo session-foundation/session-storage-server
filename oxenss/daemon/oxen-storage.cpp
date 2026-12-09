@@ -214,7 +214,8 @@ int main(int argc, char* argv[]) {
 
         // Set up oxenmq now, but don't actually start it until after we set up the ServiceNode
         // instance (because ServiceNode and OxenmqServer reference each other).
-        auto oxenmq_server_ptr = std::make_unique<server::OMQ>(x_keys, stats_access_keys);
+        auto oxenmq_server_ptr =
+                std::make_unique<server::OMQ>(x_keys, stats_access_keys, options.admin_socket);
         auto& oxenmq_server = *oxenmq_server_ptr;
 
         keepalive.status("Opening the database (a schema upgrade can take a few minutes)");

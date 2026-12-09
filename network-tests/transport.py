@@ -8,10 +8,8 @@ Tests get a transport from the `rpc` fixture, selected with `--transport`, and u
     fut = rpc.request(conn, 'store', payload)   # payload: bytes (json, or bt where supported)
     parts = fut.get()                           # [body] on success, [b'<code>', body] on error
 
-Every transport delivers replies in that same shape, the shape of oxenmq's `storage.*` replies,
-so that the tests do not care which transport carried them.  `payload` may also be given as a
-list of message parts, which is how the tests historically passed it to oxenmq; a storage RPC
-takes at most one.
+Every transport delivers replies in that same shape, so that the tests do not care which transport
+carried them.  `payload` may also be given as a list of at most one message part.
 
 Transports with `monitor` set also carry message monitoring: `rpc.monitor(conn, body)` sends a
 subscription request (bt body, bt reply in the same shape as above), and `rpc.on_notify(conn, cb)`
@@ -29,7 +27,6 @@ from datetime import timedelta
 DEFAULT_TIMEOUT = timedelta(seconds=15)
 
 # The testnet oxend the node list comes from.
-OXEND_OMQ = "curve://public.session.foundation:38161/9c5201e30957cd44e3dcc8ad7f94f48e6914deef77390f77a439a2d7e7f4cb5c"
 OXEND_HTTP = "http://public.session.foundation:38157/json_rpc"
 
 
@@ -59,7 +56,6 @@ def normalize_oxend_snode(sn):
     return {
         'ip': sn['public_ip'],
         'port_https': sn['storage_port'],
-        'port_omq': sn['storage_lmq_port'],
         'port_quic': sn['storage_lmq_port'],
         'pubkey_ed25519': sn['pubkey_ed25519'],
         'pubkey_x25519': sn['pubkey_x25519'],
@@ -73,48 +69,6 @@ class _Future:
 
     def get(self):
         return self._fut.result()
-
-
-class OMQ:
-    """Storage RPC over oxenmq (`storage.*` commands).  Requires the oxenmq python module."""
-
-    name = 'omq'
-    bt = True
-    monitor = False
-
-    def __init__(self):
-        from oxenmq import OxenMQ
-
-        self._omq = OxenMQ()
-        self._omq.max_message_size = 10 * 1024 * 1024
-        self._omq.start()
-
-    def close(self):
-        pass
-
-    def connect(self, sn):
-        from oxenmq import Address
-
-        # Without this every connection from this instance to one node shares our pubkey as its
-        # ZMQ routing id, and the node then treats each new one as taking over the last: replies
-        # to the superseded connection are lost.
-        return self._omq.connect_remote(
-            Address(sn['ip'], sn['port_omq'], bytes.fromhex(sn['pubkey_x25519'])),
-            ephemeral_routing_id=True,
-        )
-
-    def request(self, conn, method, payload=b'', *, timeout=DEFAULT_TIMEOUT):
-        return self._omq.request_future(
-            conn, f'storage.{method}', _payload_bytes(payload), request_timeout=timeout
-        )
-
-    def oxend(self, method, params):
-        from oxenmq import Address
-
-        remote = self._omq.connect_remote(Address(OXEND_OMQ))
-        r = self._omq.request_future(remote, f'rpc.{method}', json.dumps(params).encode()).get()
-        assert len(r) == 2 and r[0] == b'200', r
-        return json.loads(r[1])
 
 
 class HTTPS:
@@ -178,7 +132,7 @@ def _quic_unwrap(body):
 
 
 class _QuicReply:
-    """Turns a seshquic request future into the oxenmq reply shape."""
+    """Turns a seshquic request future into the reply shape described at the top of this file."""
 
     def __init__(self, fut):
         self._fut = fut
@@ -276,4 +230,4 @@ class QUIC:
     oxend = staticmethod(_oxend_http)
 
 
-TRANSPORTS = {t.name: t for t in (OMQ, HTTPS, QUIC)}
+TRANSPORTS = {t.name: t for t in (HTTPS, QUIC)}

@@ -85,7 +85,7 @@ def pinned_node(pytestconfig, sns):
         if want in (
             sn['pubkey_ed25519'],
             f"{sn['ip']}:{sn['port_https']}",
-            f"{sn['ip']}:{sn['port_omq']}",
+            f"{sn['ip']}:{sn['port_quic']}",
         ):
             return sn
     pytest.exit(f"--node={want} does not match any active service node")

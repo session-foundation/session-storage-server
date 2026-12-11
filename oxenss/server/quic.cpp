@@ -43,7 +43,6 @@ QUIC::QUIC(
         std::unordered_set<std::string> privileged_monitor_keys) :
         tls_creds{quic::GNUTLSCreds::make_from_ed_seckey(sk.str())},
         congestion_control{opts.congestion_control},
-        request_handler{rh},
         monitors_{*this, snode, std::move(privileged_monitor_keys)} {
     service_node_ = &snode;
     request_handler_ = &rh;

@@ -78,8 +78,9 @@ class OMQ : public MQBase {
   public:
     OMQ(const crypto::x25519_keypair& keys, std::filesystem::path admin_socket);
 
-    // Initialize oxenmq: connects to oxend, loads the initial state from it, then starts the
-    // oxenmq listener, and the admin socket listener if one is configured.  Blocks until done;
+    // Initialize oxenmq: connects to oxend, loads the initial state from it, then starts the public
+    // oxenmq listener (unless the network has already reached snode::SN_QUIC_ONLY_HARDFORK), and
+    // the admin socket listener if one is configured.  Blocks until done;
     // `keep_going` is polled while waiting on oxend and a false return aborts startup with
     // snode::startup_aborted.
     void init(

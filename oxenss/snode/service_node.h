@@ -120,7 +120,8 @@ inline constexpr std::array<uint16_t, 3> NEW_SWARM_MEMBER_HANDSHAKE_VERSION = {2
 inline constexpr std::array<uint16_t, 3> SN_QUIC_VERSION = {2, 12, 0};
 
 // The hard fork from which every node runs SN_QUIC_VERSION or later, so that node-to-node oxenmq
-// is no longer needed: from here a node's oxenmq port is neither tested nor expected to be.
+// is no longer needed: from here a node's oxenmq port is neither tested nor expected to be, and a
+// node that starts at or after it does not open its public oxenmq listener at all.
 inline constexpr hf_revision SN_QUIC_ONLY_HARDFORK = {23, 0};
 
 constexpr std::string_view to_string(SnodeStatus status) {

@@ -383,18 +383,33 @@ void OMQ::init(
     // Block until we get a block update from oxend:
     service_node_->on_oxend_connected(keep_going);
 
-    const auto port = service_node_->own_address().omq_quic_port;
-    log::info(logcat, "Starting listening for OxenMQ connections on port {}", port);
-    listen(fmt::format("tcp://0.0.0.0:{}", port),
-           /*curve=*/true,
-           // Nothing but other service nodes has any use for this listener (clients reach us over
-           // HTTPS or QUIC, and local admin access is through the admin socket), so a connection
-           // from any other key is refused outright.  oxenmq decides `sn` by looking up the
-           // connecting key in the active SN list that Contacts keeps current, which is already
-           // populated from oxend by the time we start listening.
-           [](std::string_view /*addr*/, std::string_view /*pk*/, bool sn) {
-               return sn ? oxenmq::AuthLevel::none : oxenmq::AuthLevel::denied;
-           });
+    // From SN_QUIC_ONLY_HARDFORK every node reaches every other over QUIC, so the public listener
+    // is only needed by a node that starts before that hard fork.  oxenmq cannot close a listener
+    // once it is open, so a node that is running when the hard fork arrives keeps its listener
+    // until it is restarted.
+    if (const auto hf = service_node_->hf(); hf >= snode::SN_QUIC_ONLY_HARDFORK)
+        log::info(
+                logcat,
+                "Not listening for OxenMQ connections: node-to-node traffic is QUIC-only from HF "
+                "{}.{}, and the network is at HF {}.{}",
+                snode::SN_QUIC_ONLY_HARDFORK.first,
+                snode::SN_QUIC_ONLY_HARDFORK.second,
+                hf.first,
+                hf.second);
+    else {
+        const auto port = service_node_->own_address().omq_quic_port;
+        log::info(logcat, "Starting listening for OxenMQ connections on port {}", port);
+        listen(fmt::format("tcp://0.0.0.0:{}", port),
+               /*curve=*/true,
+               // Nothing but other service nodes has any use for this listener (clients reach us
+               // over HTTPS or QUIC, and local admin access is through the admin socket), so a
+               // connection from any other key is refused outright.  oxenmq decides `sn` by
+               // looking up the connecting key in the active SN list that Contacts keeps current,
+               // which is already populated from oxend by the time we start listening.
+               [](std::string_view /*addr*/, std::string_view /*pk*/, bool sn) {
+                   return sn ? oxenmq::AuthLevel::none : oxenmq::AuthLevel::denied;
+               });
+    }
 
     if (!admin_socket_.empty()) {
         auto bind = "ipc://{}"_format(util::to_sv(admin_socket_.u8string()));

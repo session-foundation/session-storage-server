@@ -3,7 +3,7 @@
 #include <oxenc/hex.h>
 #include <oxenss/utils/string_utils.hpp>
 
-#include <catch2/catch.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <fmt/chrono.h>
 #include <chrono>

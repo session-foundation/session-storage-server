@@ -14,7 +14,10 @@
 #include <future>
 
 #include <SQLiteCpp/SQLiteCpp.h>
-#include <catch2/catch.hpp>
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include "oxenss/common/format.h"
 #include "oxenss/utils/time.hpp"
@@ -128,7 +131,7 @@ TEST_CASE("storage - slow query logging", "[storage]") {
         // The same wait, seen as the write's wait for the lock
         auto writes = logged("Slow write: ");
         REQUIRE(writes.size() == 1);
-        CHECK_THAT(writes[0], Catch::Matchers::Contains("ms for the write lock"));
+        CHECK_THAT(writes[0], Catch::Matchers::ContainsSubstring("ms for the write lock"));
     }
 }
 

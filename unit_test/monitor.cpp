@@ -1,4 +1,4 @@
-#include <catch2/catch.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <oxenmq/oxenmq.h>
 #include <oxenss/common/format.h>

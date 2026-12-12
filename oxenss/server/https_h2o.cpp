@@ -183,6 +183,9 @@ struct HTTPS_H2O::Impl {
     h2o_context_t ctx;
     h2o_accept_ctx_t accept_ctx{};
     std::vector<h2o_socket_t*> listeners;
+    // Accepted connections not yet closed, including any still in their TLS handshake.  Shutdown
+    // waits for this to reach zero: the loop can only be freed once nothing holds a timer on it.
+    size_t open_sockets = 0;
     // Every request still waiting for its response, so that shutdown can fail them.
     std::unordered_set<request_state*> live;
     // The upload clock of each connection with a request body arriving (see UploadClock), keyed by
@@ -200,6 +203,9 @@ struct HTTPS_H2O::Impl {
     receiver replies{{}, this};
     std::mutex replies_mutex;
     bool receiving = false;
+    // Replies posted but not yet delivered; the receiver can't be unregistered while any are
+    // queued on it.
+    std::atomic<size_t> queued_replies{0};
 
     std::atomic<bool> stop_requested{false};
     std::thread thread;
@@ -221,6 +227,11 @@ struct HTTPS_H2O::Impl {
         // over-size request gets the same response whichever backend is running.  H2O never reads
         // more of a body than we ask it for, so its own limit is not needed to bound memory.
         globalconf.max_request_entity_size = SIZE_MAX;
+        // At shutdown an HTTP/2 connection is told (GOAWAY) not to start anything new, and by
+        // default H2O then waits however long its streams take; this has it close the connection
+        // once our own grace period is up.
+        globalconf.http2.graceful_shutdown_timeout =
+                std::chrono::duration_cast<std::chrono::milliseconds>(shutdown_grace).count();
 
         // Routing is done by HTTPS::on_headers(), so every request goes to the one handler.
         auto* host =
@@ -267,6 +278,7 @@ struct HTTPS_H2O::Impl {
             delete msg;
             return;
         }
+        queued_replies++;
         h2o_multithread_send_message(&replies.super, &msg->super);
     }
 
@@ -277,6 +289,7 @@ struct HTTPS_H2O::Impl {
             h2o_linklist_unlink(&msg->super.link);
             std::unique_ptr<reply_payload> payload{msg->payload};
             delete msg;
+            impl.queued_replies--;
             auto& state = *payload->state;
             if (!state.req || state.responded)
                 continue;
@@ -452,13 +465,12 @@ struct HTTPS_H2O::Impl {
         if (err)
             return;
         auto& impl = *static_cast<Impl*>(listener->data);
-        while (auto* sock = h2o_evloop_socket_accept(listener))
+        while (auto* sock = h2o_evloop_socket_accept(listener)) {
+            impl.open_sockets++;
+            sock->on_close.cb = [](void* data) { static_cast<Impl*>(data)->open_sockets--; };
+            sock->on_close.data = &impl;
             h2o_accept(&impl.accept_ctx, sock);
-    }
-
-    size_t open_connections() const {
-        return ctx._conns.num_conns.idle + ctx._conns.num_conns.active +
-               ctx._conns.num_conns.shutdown;
+        }
     }
 
     template <typename Pred>
@@ -529,7 +541,7 @@ struct HTTPS_H2O::Impl {
             }
         }
         h2o_context_close_idle_connections(&ctx, SIZE_MAX, 0);
-        run_until([this] { return open_connections() == 0; }, shutdown_flush);
+        run_until([this] { return open_sockets == 0; }, shutdown_flush);
 
         {
             std::lock_guard lock{replies_mutex};
@@ -537,23 +549,21 @@ struct HTTPS_H2O::Impl {
         }
         // Replies posted before that are still queued; the receiver must be empty before it can
         // be unregistered.  Their requests are gone, so delivering them just drops them.
-        run_until(
-                [this] { return h2o_linklist_is_empty(&replies.super._messages); }, shutdown_flush);
+        run_until([this] { return queued_replies == 0; }, shutdown_flush);
         h2o_multithread_unregister_receiver(ctx.queue, &replies.super);
 
-        size_t still_open = open_connections();
         h2o_context_dispose(&ctx);
-        // The loop can only be destroyed once nothing holds a timer on it, which a connection
-        // that never closed (or a TLS handshake still pending) still does.  This only happens at
-        // shutdown, so leaving the loop behind is the lesser evil.
-        if (still_open == 0 && h2o_timerwheel_get_wake_at(loop->_timeouts) == UINT64_MAX)
+        // The loop can only be destroyed once nothing holds a timer on it, which a connection that
+        // never closed still does.  This only happens at shutdown, so leaving the loop behind is
+        // the lesser evil.
+        if (open_sockets == 0)
             h2o_evloop_destroy(loop);
         else
             log::warning(
                     logcat,
                     "HTTPS server shut down with {} connection(s) still open; not freeing its "
                     "event loop",
-                    still_open);
+                    open_sockets);
         loop = nullptr;
         // Empties the per-thread caches completely, since they die with this thread.  (This is
         // what h2o_cleanup_thread(0, ...) does, but only on a thread's first call; it does nothing

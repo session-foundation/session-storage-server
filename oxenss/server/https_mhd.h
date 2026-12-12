@@ -28,7 +28,7 @@ class HTTPS_MHD : public HTTPS {
             snode::ServiceNode& sn,
             rpc::RequestHandler& rh,
             rpc::RateLimiter& rl,
-            std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+            BindAddresses bind,
             const std::filesystem::path& ssl_cert,
             const std::filesystem::path& ssl_key,
             crypto::legacy_keypair legacy_keys);
@@ -60,7 +60,7 @@ class HTTPS_MHD : public HTTPS {
 
     bool any_suspended();
 
-    std::vector<std::tuple<std::string, uint16_t, bool>> bind_;
+    BindAddresses bind_;
     std::string cert_pem_, key_pem_;
     std::vector<MHD_Daemon*> daemons_;
     bool started_ = false, stopped_ = false;

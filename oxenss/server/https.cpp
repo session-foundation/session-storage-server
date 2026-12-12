@@ -7,6 +7,7 @@
 #include <oxenss/snode/service_node.h>
 #include <oxenss/utils/string_utils.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <fmt/ranges.h>
@@ -17,6 +18,12 @@
 #include <oxen/quic/format.hpp>
 #include <oxenmq/oxenmq.h>
 #include <variant>
+
+extern "C" {
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+}
 
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
 #include "https_uws.h"
@@ -71,7 +78,82 @@ std::span<const HttpsBackend> available_https_backends() {
     return backends;
 }
 
+void bind_all(
+        const BindAddresses& bind,
+        const std::function<void(const std::string& addr, uint16_t port, bool dual_stack)>& open) {
+    bool have_v4 = false;
+    for (const auto& [addr, port, required] : bind)
+        have_v4 |= addr.find(':') == std::string::npos;
+
+    bool any_bound = false, required_failed = false;
+    for (const auto& [addr, port, required] : bind) {
+        try {
+            open(addr, port, /*dual_stack=*/!have_v4);
+            any_bound = true;
+            log::info(logcat, "HTTPS server listening at {}:{}", addr, port);
+        } catch (const std::exception& e) {
+            if (required) {
+                required_failed = true;
+                log::critical(
+                        logcat,
+                        "HTTPS server failed to bind to required address {}:{}: {}",
+                        addr,
+                        port,
+                        e.what());
+            } else {
+                log::warning(
+                        logcat,
+                        "HTTPS server failed to bind to (non-required) address {}:{}: {}",
+                        addr,
+                        port,
+                        e.what());
+            }
+        }
+    }
+
+    if (!any_bound || required_failed) {
+        std::string error = "RPC HTTP server failed to bind{}; tried to bind to: "_format(
+                any_bound ? "" : "; no valid bind address(es) given");
+        for (const auto& [addr, port, required] : bind)
+            fmt::format_to(std::back_inserter(error), " {}:{}", addr, port);
+        throw std::runtime_error{error};
+    }
+}
+
+size_t to_sockaddr(const std::string& addr, uint16_t port, sockaddr_storage& out) {
+    out = {};
+    if (addr.find(':') != std::string::npos) {
+        auto* in6 = reinterpret_cast<sockaddr_in6*>(&out);
+        in6->sin6_family = AF_INET6;
+        in6->sin6_port = htons(port);
+        if (inet_pton(AF_INET6, addr.c_str(), &in6->sin6_addr) != 1)
+            throw std::invalid_argument{"invalid IPv6 address '" + addr + "'"};
+        return sizeof(sockaddr_in6);
+    }
+    auto* in = reinterpret_cast<sockaddr_in*>(&out);
+    in->sin_family = AF_INET;
+    in->sin_port = htons(port);
+    if (inet_pton(AF_INET, addr.c_str(), &in->sin_addr) != 1)
+        throw std::invalid_argument{"invalid IPv4 address '" + addr + "'"};
+    return sizeof(sockaddr_in);
+}
+
+void HttpsRequest::set_remote(const sockaddr* sa) {
+    if (sa && sa->sa_family == AF_INET) {
+        const auto* in = reinterpret_cast<const sockaddr_in*>(sa);
+        set_remote({reinterpret_cast<const uint8_t*>(&in->sin_addr), 4});
+    } else if (sa && sa->sa_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
+        set_remote({reinterpret_cast<const uint8_t*>(&in6->sin6_addr), 16});
+    } else {
+        set_remote(std::span<const uint8_t>{});
+    }
+}
+
 void HttpsRequest::set_remote(std::span<const uint8_t> raw) {
+    constexpr std::array<uint8_t, 12> v4_mapped_prefix{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (raw.size() == 16 && std::ranges::equal(raw.first<12>(), v4_mapped_prefix))
+        raw = raw.subspan(12);
     remote_ip.reset();
     if (raw.size() == 4) {
         remote_addr = oxen::quic::ipv4{raw.first<4>()}.to_string();
@@ -415,7 +497,7 @@ std::unique_ptr<HTTPS> make_https(
         snode::ServiceNode& sn,
         rpc::RequestHandler& rh,
         rpc::RateLimiter& rl,
-        std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+        BindAddresses bind,
         const std::filesystem::path& ssl_cert,
         const std::filesystem::path& ssl_key,
         crypto::legacy_keypair legacy_keys) {

@@ -135,25 +135,6 @@ namespace {
         return MHD_YES;
     }
 
-    void set_remote(HttpsRequest& req, MHD_Connection* conn) {
-        const auto* info = MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
-        const sockaddr* sa = info ? info->client_addr : nullptr;
-        if (sa && sa->sa_family == AF_INET) {
-            const auto* in = reinterpret_cast<const sockaddr_in*>(sa);
-            req.set_remote({reinterpret_cast<const uint8_t*>(&in->sin_addr), 4});
-        } else if (sa && sa->sa_family == AF_INET6) {
-            const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
-            std::span<const uint8_t> addr{reinterpret_cast<const uint8_t*>(&in6->sin6_addr), 16};
-            // On a dual-stack socket IPv4 clients show up as ::ffff:a.b.c.d; report them as the
-            // IPv4 address they are, as uWebSockets does.
-            if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr))
-                addr = addr.subspan(12);
-            req.set_remote(addr);
-        } else {
-            req.set_remote({});
-        }
-    }
-
     // libmicrohttpd's option-array callback entries want the function pointer smuggled through an
     // intptr_t.
     template <typename F>
@@ -167,7 +148,7 @@ HTTPS_MHD::HTTPS_MHD(
         snode::ServiceNode& sn,
         rpc::RequestHandler& rh,
         rpc::RateLimiter& rl,
-        std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+        BindAddresses bind,
         const std::filesystem::path& ssl_cert,
         const std::filesystem::path& ssl_key,
         crypto::legacy_keypair legacy_keys) :
@@ -230,7 +211,8 @@ MHD_Result HTTPS_MHD::on_request(
         req.method = method;
         req.uri = url;
         MHD_get_connection_values_n(conn, MHD_HEADER_KIND, header_iterator, &req.headers);
-        set_remote(req, conn);
+        const auto* info = MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CLIENT_ADDRESS);
+        req.set_remote(info ? info->client_addr : nullptr);
 
         auto immediate = on_headers(req);
 
@@ -348,21 +330,9 @@ void HTTPS_MHD::on_log(const char* fmt, va_list ap) {
 }
 
 MHD_Daemon* HTTPS_MHD::start_daemon(const std::string& addr, uint16_t port, bool dual_stack) {
-    sockaddr_storage ss{};
-    bool v6 = addr.find(':') != std::string::npos;
-    if (v6) {
-        auto* in6 = reinterpret_cast<sockaddr_in6*>(&ss);
-        in6->sin6_family = AF_INET6;
-        in6->sin6_port = htons(port);
-        if (inet_pton(AF_INET6, addr.c_str(), &in6->sin6_addr) != 1)
-            throw std::runtime_error{"invalid IPv6 address '" + addr + "'"};
-    } else {
-        auto* in = reinterpret_cast<sockaddr_in*>(&ss);
-        in->sin_family = AF_INET;
-        in->sin_port = htons(port);
-        if (inet_pton(AF_INET, addr.c_str(), &in->sin_addr) != 1)
-            throw std::runtime_error{"invalid IPv4 address '" + addr + "'"};
-    }
+    sockaddr_storage ss;
+    to_sockaddr(addr, port, ss);
+    bool v6 = ss.ss_family == AF_INET6;
 
     // MHD_USE_AUTO picks epoll on Linux (poll elsewhere); ITC is what lets a resume from a worker
     // thread wake the polling thread up.
@@ -428,43 +398,13 @@ void HTTPS_MHD::start() {
         throw std::logic_error{"Cannot call HTTPS::start() more than once"};
     started_ = true;
 
-    // A "::" listener only gets to take IPv4 as well if nothing else is binding the IPv4 side.
-    bool have_v4 = false;
-    for (const auto& [addr, port, required] : bind_)
-        have_v4 |= addr.find(':') == std::string::npos;
-
-    std::string failures;
-    for (const auto& [addr, port, required] : bind_) {
-        try {
-            daemons_.push_back(start_daemon(addr, port, /*dual_stack=*/!have_v4));
-            log::info(logcat, "HTTPS server listening at {}:{}", addr, port);
-        } catch (const std::exception& e) {
-            if (required) {
-                log::critical(
-                        logcat,
-                        "HTTPS server failed to bind to required address {}:{}: {}",
-                        addr,
-                        port,
-                        e.what());
-                fmt::format_to(std::back_inserter(failures), " {}:{}", addr, port);
-            } else {
-                log::warning(
-                        logcat,
-                        "HTTPS server failed to bind to (non-required) address {}:{}: {}",
-                        addr,
-                        port,
-                        e.what());
-            }
-        }
-    }
-
-    if (daemons_.empty() || !failures.empty()) {
-        std::string error = "RPC HTTP server failed to bind{}; tried to bind to: "_format(
-                daemons_.empty() ? "; no valid bind address(es) given" : "");
-        for (const auto& [addr, port, required] : bind_)
-            fmt::format_to(std::back_inserter(error), " {}:{}", addr, port);
+    try {
+        bind_all(bind_, [this](const std::string& addr, uint16_t port, bool dual_stack) {
+            daemons_.push_back(start_daemon(addr, port, dual_stack));
+        });
+    } catch (...) {
         shutdown();
-        throw std::runtime_error{error};
+        throw;
     }
 }
 

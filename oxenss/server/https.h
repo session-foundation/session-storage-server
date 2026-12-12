@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +20,9 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
+
+struct sockaddr;
+struct sockaddr_storage;
 
 namespace oxenmq {
 class OxenMQ;
@@ -40,6 +44,22 @@ std::optional<HttpsBackend> parse_https_backend(std::string_view name);
 
 // The backends compiled into this binary.
 std::span<const HttpsBackend> available_https_backends();
+
+// The addresses an HTTPS server listens on, as {address, port, required}; see make_https().
+using BindAddresses = std::vector<std::tuple<std::string, uint16_t, bool>>;
+
+// Opens a listener on each of `bind` by calling `open(address, port, dual_stack)`, which throws if
+// it cannot.  Every backend's binding is logged the same way through this, and it throws the error
+// that aborts startup if a required address fails or nothing could be bound at all.  `dual_stack`
+// says whether an IPv6 listener should take IPv4 connections too, which is only possible when
+// nothing in `bind` is binding the IPv4 side.
+void bind_all(
+        const BindAddresses& bind,
+        const std::function<void(const std::string& addr, uint16_t port, bool dual_stack)>& open);
+
+// Fills `out` with the socket address for `port` on `addr` (an IPv4 or IPv6 address), returning its
+// length.  Throws std::invalid_argument if `addr` is neither.
+size_t to_sockaddr(const std::string& addr, uint16_t port, sockaddr_storage& out);
 
 // The TLS 1.2 cipher list for the backends built on OpenSSL.  It is chosen for speed, not
 // strength: the client cannot verify our certificate, so the TLS layer protects nothing that the
@@ -106,8 +126,13 @@ struct HttpsRequest {
     std::string body;
 
     // Sets `remote_addr` and `remote_ip` from a raw network-order address of 4 (IPv4) or 16
-    // (IPv6) bytes.
+    // (IPv6) bytes.  An IPv4-mapped IPv6 address (how an IPv4 client appears on a dual-stack
+    // socket) is reported as the IPv4 address it is.
     void set_remote(std::span<const uint8_t> raw);
+
+    // Sets `remote_addr` and `remote_ip` from a socket address, as set_remote() above; anything but
+    // an IPv4 or IPv6 address (including nullptr) leaves them unknown.
+    void set_remote(const sockaddr* sa);
 };
 
 class HTTPS;
@@ -292,7 +317,7 @@ std::unique_ptr<HTTPS> make_https(
         snode::ServiceNode& sn,
         rpc::RequestHandler& rh,
         rpc::RateLimiter& rl,
-        std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+        BindAddresses bind,
         const std::filesystem::path& ssl_cert,
         const std::filesystem::path& ssl_key,
         crypto::legacy_keypair legacy_keys);

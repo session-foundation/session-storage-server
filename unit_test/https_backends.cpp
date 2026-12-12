@@ -25,6 +25,7 @@
 #include <oxenss/common/format.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -34,6 +35,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+extern "C" {
+#include <netinet/in.h>
+#include <sys/socket.h>
+}
 
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
 #include <oxenss/server/https_uws.h>
@@ -194,6 +200,68 @@ cpr::Response get(const test_node& node, std::string_view path) {
 const std::string info_request = R"({"method":"info","params":{}})";
 
 }  // namespace
+
+TEST_CASE("https remote addresses", "[https]") {
+    server::HttpsRequest req;
+
+    SECTION("an IPv4 client on a dual-stack socket is reported as IPv4") {
+        const std::array<uint8_t, 16> mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4};
+        req.set_remote(mapped);
+        CHECK(req.remote_addr == "1.2.3.4");
+        REQUIRE(req.remote_ip);
+        CHECK(req.remote_ip->to_string() == "::ffff:1.2.3.4");
+    }
+
+    SECTION("from a socket address") {
+        sockaddr_storage ss;
+        CHECK(server::to_sockaddr("2001:db8::1", 443, ss) == sizeof(sockaddr_in6));
+        req.set_remote(reinterpret_cast<const sockaddr*>(&ss));
+        CHECK(req.remote_addr == "[2001:db8::1]");
+        CHECK(server::to_sockaddr("1.2.3.4", 443, ss) == sizeof(sockaddr_in));
+        req.set_remote(reinterpret_cast<const sockaddr*>(&ss));
+        CHECK(req.remote_addr == "1.2.3.4");
+        req.set_remote(static_cast<const sockaddr*>(nullptr));
+        CHECK_FALSE(req.remote_ip);
+    }
+
+    SECTION("an invalid bind address is rejected") {
+        sockaddr_storage ss;
+        CHECK_THROWS_AS(server::to_sockaddr("not.an.address", 443, ss), std::invalid_argument);
+    }
+}
+
+TEST_CASE("https binding", "[https]") {
+    std::vector<std::string> opened;
+    std::vector<bool> dual_stack;
+    auto open = [&](const std::string& addr, uint16_t, bool dual) {
+        // An IPv6 form, so that it does not count as something binding the IPv4 side.
+        if (addr == "::bad")
+            throw std::runtime_error{"nope"};
+        opened.push_back(addr);
+        dual_stack.push_back(dual);
+    };
+
+    SECTION("a failed optional address is tolerated") {
+        server::bind_all({{"::", 1, true}, {"::bad", 1, false}}, open);
+        CHECK(opened == std::vector<std::string>{"::"});
+        // Nothing binds the IPv4 side, so the IPv6 listener can take it too.
+        CHECK(dual_stack == std::vector<bool>{true});
+    }
+
+    SECTION("an IPv6 listener alongside an IPv4 one is IPv6 only") {
+        server::bind_all({{"0.0.0.0", 1, true}, {"::", 1, true}}, open);
+        CHECK(dual_stack == std::vector<bool>{false, false});
+    }
+
+    SECTION("a failed required address aborts startup") {
+        CHECK_THROWS_AS(
+                server::bind_all({{"::", 1, false}, {"::bad", 1, true}}, open), std::runtime_error);
+    }
+
+    SECTION("binding nothing at all aborts startup") {
+        CHECK_THROWS_AS(server::bind_all({{"::bad", 1, false}}, open), std::runtime_error);
+    }
+}
 
 TEST_CASE("https upload clock", "[https]") {
     using server::BODY_RECEIVE_WINDOW;

@@ -130,24 +130,9 @@ namespace {
     // Opens a listening socket on `addr`:`port`.  An IPv6 socket also takes IPv4 connections
     // when `dual_stack` is set; that is only possible if nothing else is binding the IPv4 side.
     int open_listener(const std::string& addr, uint16_t port, bool dual_stack) {
-        sockaddr_storage ss{};
-        socklen_t len;
-        bool v6 = addr.find(':') != std::string::npos;
-        if (v6) {
-            auto* in6 = reinterpret_cast<sockaddr_in6*>(&ss);
-            in6->sin6_family = AF_INET6;
-            in6->sin6_port = htons(port);
-            if (inet_pton(AF_INET6, addr.c_str(), &in6->sin6_addr) != 1)
-                throw std::runtime_error{"invalid IPv6 address '" + addr + "'"};
-            len = sizeof(sockaddr_in6);
-        } else {
-            auto* in = reinterpret_cast<sockaddr_in*>(&ss);
-            in->sin_family = AF_INET;
-            in->sin_port = htons(port);
-            if (inet_pton(AF_INET, addr.c_str(), &in->sin_addr) != 1)
-                throw std::runtime_error{"invalid IPv4 address '" + addr + "'"};
-            len = sizeof(sockaddr_in);
-        }
+        sockaddr_storage ss;
+        auto len = static_cast<socklen_t>(to_sockaddr(addr, port, ss));
+        bool v6 = ss.ss_family == AF_INET6;
 
         int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd == -1)
@@ -173,30 +158,11 @@ namespace {
         return ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
     }
 
-    void set_remote(HttpsRequest& request, h2o_req_t* req) {
-        sockaddr_storage ss{};
-        auto len = req->conn->callbacks->get_peername(req->conn, reinterpret_cast<sockaddr*>(&ss));
-        if (len != 0 && ss.ss_family == AF_INET) {
-            const auto* in = reinterpret_cast<const sockaddr_in*>(&ss);
-            request.set_remote({reinterpret_cast<const uint8_t*>(&in->sin_addr), 4});
-        } else if (len != 0 && ss.ss_family == AF_INET6) {
-            const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-            std::span<const uint8_t> addr{reinterpret_cast<const uint8_t*>(&in6->sin6_addr), 16};
-            // On a dual-stack socket IPv4 clients show up as ::ffff:a.b.c.d; report them as the
-            // IPv4 address they are, as the other backends do.
-            if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr))
-                addr = addr.subspan(12);
-            request.set_remote(addr);
-        } else {
-            request.set_remote({});
-        }
-    }
-
 }  // namespace
 
 struct HTTPS_H2O::Impl {
     HTTPS_H2O& https;
-    std::vector<std::tuple<std::string, uint16_t, bool>> bind;
+    BindAddresses bind;
     SSL_CTX* ssl_ctx = nullptr;
 
     h2o_globalconf_t globalconf;
@@ -240,7 +206,7 @@ struct HTTPS_H2O::Impl {
     bool started = false, stopped = false;
 
     Impl(HTTPS_H2O& https,
-         std::vector<std::tuple<std::string, uint16_t, bool>> bind_,
+         BindAddresses bind_,
          const std::filesystem::path& ssl_cert,
          const std::filesystem::path& ssl_key) :
             https{https}, bind{std::move(bind_)} {
@@ -406,7 +372,10 @@ struct HTTPS_H2O::Impl {
             request.headers[std::string{h.name->base, h.name->len}] =
                     std::string{h.value.base, h.value.len};
         }
-        set_remote(request, req);
+        sockaddr_storage peer{};
+        bool have_peer = req->conn->callbacks->get_peername(
+                                 req->conn, reinterpret_cast<sockaddr*>(&peer)) != 0;
+        request.set_remote(have_peer ? reinterpret_cast<const sockaddr*>(&peer) : nullptr);
 
         if (auto immediate = https.on_headers(request)) {
             write(req, std::move(immediate->response), immediate->force_close);
@@ -599,45 +568,15 @@ struct HTTPS_H2O::Impl {
             throw std::logic_error{"Cannot call HTTPS::start() more than once"};
         started = true;
 
-        // A "::" listener only gets to take IPv4 as well if nothing else is binding the IPv4 side.
-        bool have_v4 = false;
-        for (const auto& [addr, port, required] : bind)
-            have_v4 |= addr.find(':') == std::string::npos;
-
-        bool required_failed = false;
-        for (const auto& [addr, port, required] : bind) {
-            try {
-                listen_fds.push_back(open_listener(addr, port, /*dual_stack=*/!have_v4));
-                log::info(logcat, "HTTPS server listening at {}:{}", addr, port);
-            } catch (const std::exception& e) {
-                if (required) {
-                    required_failed = true;
-                    log::critical(
-                            logcat,
-                            "HTTPS server failed to bind to required address {}:{}: {}",
-                            addr,
-                            port,
-                            e.what());
-                } else {
-                    log::warning(
-                            logcat,
-                            "HTTPS server failed to bind to (non-required) address {}:{}: {}",
-                            addr,
-                            port,
-                            e.what());
-                }
-            }
-        }
-
-        if (listen_fds.empty() || required_failed) {
-            std::string error = "RPC HTTP server failed to bind{}; tried to bind to: "_format(
-                    listen_fds.empty() ? "; no valid bind address(es) given" : "");
-            for (const auto& [addr, port, required] : bind)
-                fmt::format_to(std::back_inserter(error), " {}:{}", addr, port);
+        try {
+            bind_all(bind, [this](const std::string& addr, uint16_t port, bool dual_stack) {
+                listen_fds.push_back(open_listener(addr, port, dual_stack));
+            });
+        } catch (...) {
             for (int fd : listen_fds)
                 close(fd);
             listen_fds.clear();
-            throw std::runtime_error{error};
+            throw;
         }
 
         for (int fd : listen_fds)
@@ -689,7 +628,7 @@ HTTPS_H2O::HTTPS_H2O(
         snode::ServiceNode& sn,
         rpc::RequestHandler& rh,
         rpc::RateLimiter& rl,
-        std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+        BindAddresses bind,
         const std::filesystem::path& ssl_cert,
         const std::filesystem::path& ssl_key,
         crypto::legacy_keypair legacy_keys) :

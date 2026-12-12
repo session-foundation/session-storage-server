@@ -225,7 +225,7 @@ int main(int argc, char* argv[]) {
 
         rpc::RateLimiter rate_limiter{*oxenmq_server};
 
-        std::vector<std::tuple<std::string, uint16_t, bool>> https_bind;
+        server::BindAddresses https_bind;
         std::vector<oxen::quic::Address> quic_bind;
 #ifdef IPV6_V6ONLY
         // If this define is set then listen in dual stack mode.  uWebSockets doesn't give us any

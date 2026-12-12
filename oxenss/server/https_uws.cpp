@@ -123,45 +123,16 @@ HTTPS_uWS::HTTPS_uWS(
 
                 std::vector<us_listen_socket_t*> listening;
                 try {
-                    bool required_bind_failed = false;
-                    for (const auto& [addr, port, required] : bind)
-                        https.listen(
-                                addr,
-                                port,
-                                LIBUS_LISTEN_EXCLUSIVE_PORT,
-                                [&listening,
-                                 req = required,
-                                 &required_bind_failed,
-                                 addr = fmt::format("{}:{}", addr, port)](
-                                        us_listen_socket_t* sock) {
-                                    if (sock) {
-                                        log::info(logcat, "HTTPS server listening at {}", addr);
-                                        listening.push_back(sock);
-                                    } else if (req) {
-                                        required_bind_failed = true;
-                                        log::critical(
-                                                logcat,
-                                                "HTTPS server failed to bind to required address "
-                                                "{}",
-                                                addr);
-                                    } else {
-                                        log::warning(
-                                                logcat,
-                                                "HTTPS server failed to bind to (non-required) "
-                                                "address {}",
-                                                addr);
-                                    }
-                                });
-
-                    if (listening.empty() || required_bind_failed) {
-                        std::string error =
-                                "RPC HTTP server failed to bind{}; tried to bind to: "_format(
-                                        listening.empty() ? "; no valid bind address(es) given"
-                                                          : "");
-                        for (const auto& [addr, port, required] : bind)
-                            fmt::format_to(std::back_inserter(error), " {}:{}", addr, port);
-                        throw std::runtime_error{error};
-                    }
+                    bind_all(bind, [&](const std::string& addr, uint16_t port, bool) {
+                        // uWS calls the handler before listen() returns.
+                        us_listen_socket_t* sock = nullptr;
+                        https.listen(addr, port, LIBUS_LISTEN_EXCLUSIVE_PORT, [&sock](auto* s) {
+                            sock = s;
+                        });
+                        if (!sock)
+                            throw std::runtime_error{"listen failed"};
+                        listening.push_back(sock);
+                    });
                 } catch (...) {
                     startup_success.set_exception(std::current_exception());
                     return;

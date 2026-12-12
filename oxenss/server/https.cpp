@@ -7,6 +7,7 @@
 #include <oxenss/snode/service_node.h>
 #include <oxenss/utils/string_utils.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <fmt/ranges.h>
@@ -18,11 +19,20 @@
 #include <oxenmq/oxenmq.h>
 #include <variant>
 
+extern "C" {
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+}
+
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
 #include "https_uws.h"
 #endif
 #ifdef OXENSS_HTTPS_MICROHTTPD
 #include "https_mhd.h"
+#endif
+#ifdef OXENSS_HTTPS_H2O
+#include "https_h2o.h"
 #endif
 
 namespace oxenss::server {
@@ -39,6 +49,9 @@ namespace {
 #ifdef OXENSS_HTTPS_MICROHTTPD
             HttpsBackend::microhttpd,
 #endif
+#ifdef OXENSS_HTTPS_H2O
+            HttpsBackend::h2o,
+#endif
     };
 }  // namespace
 
@@ -46,6 +59,7 @@ std::string_view to_string(HttpsBackend b) {
     switch (b) {
         case HttpsBackend::uwebsockets: return "uwebsockets"sv;
         case HttpsBackend::microhttpd: return "microhttpd"sv;
+        case HttpsBackend::h2o: return "h2o"sv;
     }
     return "unknown"sv;
 }
@@ -55,6 +69,8 @@ std::optional<HttpsBackend> parse_https_backend(std::string_view name) {
         return HttpsBackend::uwebsockets;
     if (name == "microhttpd"sv || name == "mhd"sv)
         return HttpsBackend::microhttpd;
+    if (name == "h2o"sv)
+        return HttpsBackend::h2o;
     return std::nullopt;
 }
 
@@ -62,7 +78,82 @@ std::span<const HttpsBackend> available_https_backends() {
     return backends;
 }
 
+void bind_all(
+        const BindAddresses& bind,
+        const std::function<void(const std::string& addr, uint16_t port, bool dual_stack)>& open) {
+    bool have_v4 = false;
+    for (const auto& [addr, port, required] : bind)
+        have_v4 |= addr.find(':') == std::string::npos;
+
+    bool any_bound = false, required_failed = false;
+    for (const auto& [addr, port, required] : bind) {
+        try {
+            open(addr, port, /*dual_stack=*/!have_v4);
+            any_bound = true;
+            log::info(logcat, "HTTPS server listening at {}:{}", addr, port);
+        } catch (const std::exception& e) {
+            if (required) {
+                required_failed = true;
+                log::critical(
+                        logcat,
+                        "HTTPS server failed to bind to required address {}:{}: {}",
+                        addr,
+                        port,
+                        e.what());
+            } else {
+                log::warning(
+                        logcat,
+                        "HTTPS server failed to bind to (non-required) address {}:{}: {}",
+                        addr,
+                        port,
+                        e.what());
+            }
+        }
+    }
+
+    if (!any_bound || required_failed) {
+        std::string error = "RPC HTTP server failed to bind{}; tried to bind to: "_format(
+                any_bound ? "" : "; no valid bind address(es) given");
+        for (const auto& [addr, port, required] : bind)
+            fmt::format_to(std::back_inserter(error), " {}:{}", addr, port);
+        throw std::runtime_error{error};
+    }
+}
+
+size_t to_sockaddr(const std::string& addr, uint16_t port, sockaddr_storage& out) {
+    out = {};
+    if (addr.find(':') != std::string::npos) {
+        auto* in6 = reinterpret_cast<sockaddr_in6*>(&out);
+        in6->sin6_family = AF_INET6;
+        in6->sin6_port = htons(port);
+        if (inet_pton(AF_INET6, addr.c_str(), &in6->sin6_addr) != 1)
+            throw std::invalid_argument{"invalid IPv6 address '" + addr + "'"};
+        return sizeof(sockaddr_in6);
+    }
+    auto* in = reinterpret_cast<sockaddr_in*>(&out);
+    in->sin_family = AF_INET;
+    in->sin_port = htons(port);
+    if (inet_pton(AF_INET, addr.c_str(), &in->sin_addr) != 1)
+        throw std::invalid_argument{"invalid IPv4 address '" + addr + "'"};
+    return sizeof(sockaddr_in);
+}
+
+void HttpsRequest::set_remote(const sockaddr* sa) {
+    if (sa && sa->sa_family == AF_INET) {
+        const auto* in = reinterpret_cast<const sockaddr_in*>(sa);
+        set_remote({reinterpret_cast<const uint8_t*>(&in->sin_addr), 4});
+    } else if (sa && sa->sa_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
+        set_remote({reinterpret_cast<const uint8_t*>(&in6->sin6_addr), 16});
+    } else {
+        set_remote(std::span<const uint8_t>{});
+    }
+}
+
 void HttpsRequest::set_remote(std::span<const uint8_t> raw) {
+    constexpr std::array<uint8_t, 12> v4_mapped_prefix{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (raw.size() == 16 && std::ranges::equal(raw.first<12>(), v4_mapped_prefix))
+        raw = raw.subspan(12);
     remote_ip.reset();
     if (raw.size() == 4) {
         remote_addr = oxen::quic::ipv4{raw.first<4>()}.to_string();
@@ -82,6 +173,53 @@ void HttpsRequest::set_remote(std::span<const uint8_t> raw) {
     } else {
         remote_addr = "{{unknown:{}}}"_format(oxenc::to_hex(raw));
     }
+}
+
+void UploadClock::begin(clock::time_point now) {
+    if (arriving_++ == 0) {
+        deadline_ = now + BODY_RECEIVE_WINDOW;
+        window_bytes_ = 0;
+    }
+}
+
+bool UploadClock::end() {
+    if (arriving_ > 0)
+        --arriving_;
+    return arriving_ == 0;
+}
+
+bool UploadClock::received(size_t bytes, clock::time_point now) {
+    if (now > deadline_)
+        return false;
+    window_bytes_ += bytes;
+    if (window_bytes_ >= BODY_RECEIVE_WINDOW_BYTES) {
+        deadline_ = now + BODY_RECEIVE_WINDOW;
+        window_bytes_ = 0;
+    }
+    return true;
+}
+
+HttpsCall::BodyResult HttpsCall::append_body(std::string_view chunk) {
+    if (request.body.size() + chunk.size() > MAX_REQUEST_BODY_SIZE) {
+        // Only reachable without a (truthful) Content-Length, which on_headers() already checked.
+        log::warning(
+                logcat,
+                "Received HTTPS request from {} with too-large body (> {}), dropping",
+                request.remote_addr,
+                MAX_REQUEST_BODY_SIZE);
+        return BodyResult::too_large;
+    }
+    if (!upload_clock_->received(chunk.size())) {
+        log::warning(
+                logcat,
+                "Received HTTPS request from {} whose body arrived too slowly ({} bytes so far), "
+                "dropping",
+                request.remote_addr,
+                request.body.size());
+        return BodyResult::too_slow;
+    }
+    request.body += chunk;
+    return BodyResult::ok;
 }
 
 void HttpsCall::reply(rpc::Response response, bool force_close) {
@@ -122,6 +260,12 @@ rpc::Response HTTPS::error_response(
 
 rpc::Response HTTPS::busy_response() {
     return error_response(http::SERVICE_UNAVAILABLE, "Server busy, try again later"sv);
+}
+
+rpc::Response HTTPS::body_rejected_response(HttpsCall::BodyResult why) {
+    if (why == HttpsCall::BodyResult::too_slow)
+        return rpc::Response{http::REQUEST_TIMEOUT, "Request body arrived too slowly"sv};
+    return rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv};
 }
 
 RenderedResponse HTTPS::render(const rpc::Response& res) const {
@@ -248,7 +392,7 @@ std::optional<HTTPS::Immediate> HTTPS::on_headers(HttpsRequest& req) {
                     length,
                     MAX_REQUEST_BODY_SIZE);
             return Immediate{
-                    rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv},
+                    body_rejected_response(HttpsCall::BodyResult::too_large),
                     /*force_close=*/true};
         }
     }
@@ -353,7 +497,7 @@ std::unique_ptr<HTTPS> make_https(
         snode::ServiceNode& sn,
         rpc::RequestHandler& rh,
         rpc::RateLimiter& rl,
-        std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+        BindAddresses bind,
         const std::filesystem::path& ssl_cert,
         const std::filesystem::path& ssl_key,
         crypto::legacy_keypair legacy_keys) {
@@ -368,6 +512,13 @@ std::unique_ptr<HTTPS> make_https(
         case HttpsBackend::microhttpd:
 #ifdef OXENSS_HTTPS_MICROHTTPD
             return std::make_unique<HTTPS_MHD>(
+                    sn, rh, rl, std::move(bind), ssl_cert, ssl_key, std::move(legacy_keys));
+#else
+            break;
+#endif
+        case HttpsBackend::h2o:
+#ifdef OXENSS_HTTPS_H2O
+            return std::make_unique<HTTPS_H2O>(
                     sn, rh, rl, std::move(bind), ssl_cert, ssl_key, std::move(legacy_keys));
 #else
             break;

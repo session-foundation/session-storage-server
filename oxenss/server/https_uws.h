@@ -19,7 +19,7 @@ class HTTPS_uWS : public HTTPS {
             snode::ServiceNode& sn,
             rpc::RequestHandler& rh,
             rpc::RateLimiter& rl,
-            std::vector<std::tuple<std::string, uint16_t, bool>> bind,
+            BindAddresses bind,
             const std::filesystem::path& ssl_cert,
             const std::filesystem::path& ssl_key,
             crypto::legacy_keypair legacy_keys);

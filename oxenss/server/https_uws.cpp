@@ -76,22 +76,12 @@ HTTPS_uWS::HTTPS_uWS(
     //   start()).
     // startup_promise_
 
-    // This list is chosen for speed, not strength: the client cannot verify our certificate, so
-    // the TLS layer protects nothing that the payload's own encryption to our X25519 key does not
-    // already cover.  It only constrains TLS 1.2 -- TLS 1.3 suites come from
-    // SSL_CTX_set_ciphersuites, which uSockets never calls.
-    //
-    // AES-256 is omitted as it is ~7% slower than AES-128 here for strength we have no use for.
-    // Both AES-128-GCM and ChaCha20 are offered because neither is faster in general: ChaCha20
-    // wins on small payloads and on clients without AES hardware, AES on larger ones.  uSockets
-    // sets no SSL_OP_CIPHER_SERVER_PREFERENCE, so the client picks -- which is what we want, since
-    // it is the side that knows whether it has AES acceleration.
-    static constexpr auto ciphers = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305";
-
+    // uSockets sets no SSL_OP_CIPHER_SERVER_PREFERENCE, so the client picks among these, as
+    // OPENSSL_TLS12_CIPHERS intends.
     uWS::SocketContextOptions https_opts{
             .key_file_name = ssl_key.c_str(),
             .cert_file_name = ssl_cert.c_str(),
-            .ssl_ciphers = ciphers};
+            .ssl_ciphers = OPENSSL_TLS12_CIPHERS};
 
     server_thread_ = std::thread{
             [this, bind = std::move(bind), &https_opts](
@@ -133,45 +123,16 @@ HTTPS_uWS::HTTPS_uWS(
 
                 std::vector<us_listen_socket_t*> listening;
                 try {
-                    bool required_bind_failed = false;
-                    for (const auto& [addr, port, required] : bind)
-                        https.listen(
-                                addr,
-                                port,
-                                LIBUS_LISTEN_EXCLUSIVE_PORT,
-                                [&listening,
-                                 req = required,
-                                 &required_bind_failed,
-                                 addr = fmt::format("{}:{}", addr, port)](
-                                        us_listen_socket_t* sock) {
-                                    if (sock) {
-                                        log::info(logcat, "HTTPS server listening at {}", addr);
-                                        listening.push_back(sock);
-                                    } else if (req) {
-                                        required_bind_failed = true;
-                                        log::critical(
-                                                logcat,
-                                                "HTTPS server failed to bind to required address "
-                                                "{}",
-                                                addr);
-                                    } else {
-                                        log::warning(
-                                                logcat,
-                                                "HTTPS server failed to bind to (non-required) "
-                                                "address {}",
-                                                addr);
-                                    }
-                                });
-
-                    if (listening.empty() || required_bind_failed) {
-                        std::string error =
-                                "RPC HTTP server failed to bind{}; tried to bind to: "_format(
-                                        listening.empty() ? "; no valid bind address(es) given"
-                                                          : "");
-                        for (const auto& [addr, port, required] : bind)
-                            fmt::format_to(std::back_inserter(error), " {}:{}", addr, port);
-                        throw std::runtime_error{error};
-                    }
+                    bind_all(bind, [&](const std::string& addr, uint16_t port, bool) {
+                        // uWS calls the handler before listen() returns.
+                        us_listen_socket_t* sock = nullptr;
+                        https.listen(addr, port, LIBUS_LISTEN_EXCLUSIVE_PORT, [&sock](auto* s) {
+                            sock = s;
+                        });
+                        if (!sock)
+                            throw std::runtime_error{"listen failed"};
+                        listening.push_back(sock);
+                    });
                 } catch (...) {
                     startup_success.set_exception(std::current_exception());
                     return;
@@ -219,19 +180,11 @@ void HTTPS_uWS::handle(HttpResponse* res, uWS::HttpRequest* req) {
     res->onData([call = std::move(call)](std::string_view d, bool done) mutable {
         if (call->replied)
             return;
-        auto& body = call->request.body;
-        if (body.size() + d.size() > MAX_REQUEST_BODY_SIZE) {
-            // Only reachable without a (truthful) Content-Length, which on_headers() already
-            // checked; unlike libmicrohttpd, uWS lets us reply from here.
-            log::warning(
-                    logcat,
-                    "Received HTTPS request from {} with too-large body (> {}), dropping",
-                    call->request.remote_addr,
-                    MAX_REQUEST_BODY_SIZE);
-            call->reply(rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv}, true);
+        // Unlike libmicrohttpd, uWS lets us reply before the body is complete.
+        if (auto result = call->append_body(d); result != HttpsCall::BodyResult::ok) {
+            call->reply(HTTPS::body_rejected_response(result), true);
             return;
         }
-        body += d;
         if (done)
             call->https.dispatch(std::move(call));
     });

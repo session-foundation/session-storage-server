@@ -15,7 +15,7 @@ struct command_line_options {
     uint16_t https_port = 22021;
     // Which HTTPS server implementation to use; see server::HttpsBackend.  (If this one is not
     // compiled in, the command line parser substitutes one that is.)
-    std::string https_backend = "microhttpd";
+    std::string https_backend = "uwebsockets";
     uint16_t omq_quic_port = 22020;
     bool quic_gro = true;
     bool quic_gso = true;

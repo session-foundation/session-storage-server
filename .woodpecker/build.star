@@ -25,7 +25,7 @@ lib_deps = [
     "libngtcp2-dev",
     "libngtcp2-crypto-gnutls-dev",
     "libzmq3-dev",
-    # libzstd-dev and zlib1g-dev are for the H2O HTTPS backend, in the jobs that build it.
+    # libzstd-dev and zlib1g-dev are for the H2O HTTPS backend.
     "libzstd-dev",
     "make",
     "pkg-config",
@@ -173,13 +173,17 @@ def main(ctx):
         linux("Ubuntu latest (amd64)", "ubuntu-rolling"),
         linux("Debian 12 bookworm (amd64)", "debian-bookworm", setup = session_repo),
 
-        # The default build is uWebSockets only.  These keep the libmicrohttpd and H2O backends
-        # compiling, each alone and all three together, so that the parity tests run against every
+        # The default build has the uWebSockets and H2O backends.  These keep each backend
+        # compiling alone as well as all three together, so that the parity tests run against every
         # backend.
         linux(
             "Debian sid, MHD-only (amd64)",
             "debian-sid",
-            cmake = {"HTTPS_BACKEND_UWEBSOCKETS": False, "HTTPS_BACKEND_MICROHTTPD": True},
+            cmake = {
+                "HTTPS_BACKEND_UWEBSOCKETS": False,
+                "HTTPS_BACKEND_MICROHTTPD": True,
+                "HTTPS_BACKEND_H2O": False,
+            },
         ),
         linux(
             "Debian sid, H2O-only (amd64)",
@@ -189,7 +193,7 @@ def main(ctx):
         linux(
             "Debian sid, all HTTPS backends (amd64)",
             "debian-sid",
-            cmake = {"HTTPS_BACKEND_MICROHTTPD": True, "HTTPS_BACKEND_H2O": True},
+            cmake = {"HTTPS_BACKEND_MICROHTTPD": True},
         ),
 
         # ARM builds; armhf builds in a 32-bit image on the arm64 agents.  The ARM box is shared and

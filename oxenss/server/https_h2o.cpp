@@ -18,6 +18,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 
 extern "C" {
@@ -59,8 +60,13 @@ namespace {
         std::weak_ptr<h2o_call> call;
         // Set once a response has been written to `req`.
         bool responded = false;
+        // The connection's upload clock, while this request's body counts against it.
+        std::shared_ptr<UploadClock> upload_clock;
+        // H2O's id for the request's connection, which keys the connection's upload clock.
+        uint64_t conn_id;
 
-        request_state(HTTPS_H2O::Impl& impl, h2o_req_t* req) : impl{impl}, req{req} {}
+        request_state(HTTPS_H2O::Impl& impl, h2o_req_t* req) :
+                impl{impl}, req{req}, conn_id{req->conn->id} {}
     };
 
     struct h2o_call : HttpsCall {
@@ -205,6 +211,9 @@ struct HTTPS_H2O::Impl {
     std::vector<h2o_socket_t*> listeners;
     // Every request still waiting for its response, so that shutdown can fail them.
     std::unordered_set<request_state*> live;
+    // The upload clock of each connection with a request body arriving (see UploadClock), keyed by
+    // H2O's connection id; an entry goes once the last of its connection's bodies has arrived.
+    std::unordered_map<uint64_t, std::shared_ptr<UploadClock>> upload_clocks;
 
     // Our receiver on the context's inter-thread queue.  `receiving` is cleared (under the mutex)
     // once the loop thread stops taking messages; anything posted after that is dropped, since
@@ -233,10 +242,10 @@ struct HTTPS_H2O::Impl {
         // H2O sends this as the Server header itself, so render()'s copy is skipped in write().
         globalconf.server_name =
                 h2o_iovec_init(https.server_header().data(), https.server_header().size());
-        // The body size limit is enforced by the core (on Content-Length) and by append() (on
-        // what actually arrives), exactly as the other backends do, so that an over-size request
-        // gets the same response whichever backend is running.  H2O never reads more of a body
-        // than we ask it for, so its own limit is not needed to bound memory.
+        // The body size limit is enforced by the core, on Content-Length and on what actually
+        // arrives (HttpsCall::append_body()), exactly as for the other backends, so that an
+        // over-size request gets the same response whichever backend is running.  H2O never reads
+        // more of a body than we ask it for, so its own limit is not needed to bound memory.
         globalconf.max_request_entity_size = SIZE_MAX;
 
         // Routing is done by HTTPS::on_headers(), so every request goes to the one handler.
@@ -298,12 +307,12 @@ struct HTTPS_H2O::Impl {
             if (!state.req || state.responded)
                 continue;
             state.responded = true;
-            impl.write(state.req, payload->response, payload->force_close);
+            impl.write(state.req, std::move(payload->response), payload->force_close);
         }
     }
 
     // Writes `response` as the response to `req`.  Loop thread only.
-    void write(h2o_req_t* req, const rpc::Response& response, bool force_close) {
+    void write(h2o_req_t* req, rpc::Response response, bool force_close) {
         auto rendered = https.render(response);
         req->res.status = rendered.status.first;
         req->res.reason =
@@ -332,24 +341,36 @@ struct HTTPS_H2O::Impl {
         h2o_send_inline(req, rendered.body.data(), rendered.body.size());
     }
 
-    // Adds `chunk` to the call's body, or rejects the request if that would take it over the limit
-    // (returning false).
+    // Starts counting `state`'s body against its connection's upload clock.
+    void begin_body(request_state& state, HttpsCall& call) {
+        auto& clock = upload_clocks[state.conn_id];
+        if (!clock)
+            clock = std::make_shared<UploadClock>();
+        clock->begin();
+        call.use_upload_clock(clock);
+        state.upload_clock = clock;
+    }
+
+    // Stops counting `state`'s body against its connection's upload clock, once its body has
+    // arrived or will no longer be read.  Safe to call more than once.
+    void end_body(request_state& state) {
+        if (!state.upload_clock)
+            return;
+        if (state.upload_clock->end())
+            upload_clocks.erase(state.conn_id);
+        state.upload_clock.reset();
+    }
+
+    // Adds `chunk` to the call's body, or (returning false) answers and stops reading the request
+    // if the body is too large or arriving too slowly.
     bool append(request_state& state, h2o_call& call, h2o_iovec_t chunk) {
-        auto& body = call.request.body;
-        if (body.size() + chunk.len > MAX_REQUEST_BODY_SIZE) {
-            // Only reachable without a (truthful) Content-Length, which on_headers() already
-            // checked.
-            log::warning(
-                    logcat,
-                    "Received HTTPS request from {} with too-large body (> {}), dropping",
-                    call.request.remote_addr,
-                    MAX_REQUEST_BODY_SIZE);
-            state.reading.reset();
-            call.reply(rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv}, true);
-            return false;
-        }
-        body.append(chunk.base, chunk.len);
-        return true;
+        auto result = call.append_body({chunk.base, chunk.len});
+        if (result == HttpsCall::BodyResult::ok)
+            return true;
+        end_body(state);
+        state.reading.reset();
+        call.reply(HTTPS::body_rejected_response(result), true);
+        return false;
     }
 
     void on_request(h2o_req_t* req) {
@@ -366,7 +387,7 @@ struct HTTPS_H2O::Impl {
         set_remote(request, req);
 
         if (auto immediate = https.on_headers(request)) {
-            write(req, immediate->response, immediate->force_close);
+            write(req, std::move(immediate->response), immediate->force_close);
             return;
         }
 
@@ -383,12 +404,14 @@ struct HTTPS_H2O::Impl {
         auto call = std::make_shared<h2o_call>(https, state);
         call->request = std::move(request);
         state->call = call;
+        begin_body(*state, *call);
 
         // Whatever of the body has arrived so far is in req->entity.
         if (!append(*state, *call, req->entity))
             return;
         if (!req->proceed_req) {
             // The body was complete before we were called.
+            end_body(*state);
             https.dispatch(std::move(call));
             return;
         }
@@ -412,6 +435,7 @@ struct HTTPS_H2O::Impl {
         if (!append(state, *call, req->entity))
             return;
         if (is_end_stream) {
+            end_body(state);
             state.reading.reset();
             https.dispatch(std::move(call));
             return;
@@ -423,6 +447,7 @@ struct HTTPS_H2O::Impl {
     // Called (on the loop thread) when H2O frees a request we were tracking: either it has been
     // answered, or the client went away.
     void on_request_gone(request_state& state) {
+        end_body(state);
         state.req = nullptr;
         live.erase(&state);
         if (!state.responded) {

@@ -77,7 +77,8 @@ namespace oxenss::http {
 using response_code = std::pair<int, std::string_view>;
 inline constexpr response_code OK{200, "OK"sv}, BAD_REQUEST{400, "Bad Request"sv},
         UNAUTHORIZED{401, "Unauthorized"sv}, FORBIDDEN{403, "Forbidden"sv},
-        NOT_FOUND{404, "Not Found"sv}, NOT_ACCEPTABLE{406, "Not Acceptable"sv}, GONE{410, "Gone"sv},
+        NOT_FOUND{404, "Not Found"sv}, NOT_ACCEPTABLE{406, "Not Acceptable"sv},
+        REQUEST_TIMEOUT{408, "Request Timeout"sv}, GONE{410, "Gone"sv},
         PAYLOAD_TOO_LARGE{413, "Payload Too Large"sv},
         MISDIRECTED_REQUEST{421, "Misdirected Request"sv},
         TOO_MANY_REQUESTS{429, "Too Many Requests"sv},
@@ -93,6 +94,7 @@ inline constexpr response_code from_code(int status) {
         case 403: return FORBIDDEN;
         case 404: return NOT_FOUND;
         case 406: return NOT_ACCEPTABLE;
+        case 408: return REQUEST_TIMEOUT;
         case 410: return GONE;
         case 413: return PAYLOAD_TOO_LARGE;
         case 421: return MISDIRECTED_REQUEST;

@@ -261,21 +261,18 @@ MHD_Result HTTPS_MHD::on_request(
 
     if (*upload_data_size > 0) {
         // Body chunk.  We are not allowed to queue a response from here, so an over-size body is
-        // just noted and rejected once the upload ends.  (With no `call` the reply is already
-        // decided and the body is simply discarded.)
+        // just noted and rejected once the upload ends, while a body arriving too slowly has its
+        // connection dropped (waiting for the end of it is exactly what we must not do).  (With no
+        // `call` the reply is already decided and the body is simply discarded.)
         if (ctx->call && !ctx->call->too_large) {
-            auto& body = ctx->call->request.body;
-            if (body.size() + *upload_data_size > MAX_REQUEST_BODY_SIZE) {
-                log::warning(
-                        logcat,
-                        "Received HTTPS request from {} with too-large body (> {}), dropping",
-                        ctx->call->request.remote_addr,
-                        MAX_REQUEST_BODY_SIZE);
-                ctx->call->too_large = true;
-                body.clear();
-                body.shrink_to_fit();
-            } else {
-                body.append(upload_data, *upload_data_size);
+            switch (ctx->call->append_body({upload_data, *upload_data_size})) {
+                case HttpsCall::BodyResult::ok: break;
+                case HttpsCall::BodyResult::too_large:
+                    ctx->call->too_large = true;
+                    ctx->call->request.body.clear();
+                    ctx->call->request.body.shrink_to_fit();
+                    break;
+                case HttpsCall::BodyResult::too_slow: return MHD_NO;
             }
         }
         *upload_data_size = 0;
@@ -286,7 +283,7 @@ MHD_Result HTTPS_MHD::on_request(
         // Body complete.  Park the connection and hand the request off; the response comes back
         // through MhdConn::deliver(), which resumes us and we land in the block below.
         if (call->too_large) {
-            call->reply(rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv}, true);
+            call->reply(body_rejected_response(HttpsCall::BodyResult::too_large), true);
         } else {
             MHD_suspend_connection(conn);
             {

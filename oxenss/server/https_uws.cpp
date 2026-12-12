@@ -209,19 +209,11 @@ void HTTPS_uWS::handle(HttpResponse* res, uWS::HttpRequest* req) {
     res->onData([call = std::move(call)](std::string_view d, bool done) mutable {
         if (call->replied)
             return;
-        auto& body = call->request.body;
-        if (body.size() + d.size() > MAX_REQUEST_BODY_SIZE) {
-            // Only reachable without a (truthful) Content-Length, which on_headers() already
-            // checked; unlike libmicrohttpd, uWS lets us reply from here.
-            log::warning(
-                    logcat,
-                    "Received HTTPS request from {} with too-large body (> {}), dropping",
-                    call->request.remote_addr,
-                    MAX_REQUEST_BODY_SIZE);
-            call->reply(rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv}, true);
+        // Unlike libmicrohttpd, uWS lets us reply before the body is complete.
+        if (auto result = call->append_body(d); result != HttpsCall::BodyResult::ok) {
+            call->reply(HTTPS::body_rejected_response(result), true);
             return;
         }
-        body += d;
         if (done)
             call->https.dispatch(std::move(call));
     });

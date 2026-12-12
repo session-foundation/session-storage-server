@@ -195,6 +195,51 @@ const std::string info_request = R"({"method":"info","params":{}})";
 
 }  // namespace
 
+TEST_CASE("https upload clock", "[https]") {
+    using server::BODY_RECEIVE_WINDOW;
+    using server::BODY_RECEIVE_WINDOW_BYTES;
+    const auto t0 = server::UploadClock::clock::now();
+
+    SECTION("a body must deliver a window's worth of bytes within the window") {
+        server::UploadClock c;
+        c.begin(t0);
+        CHECK(c.received(1000, t0 + 5s));
+        CHECK(c.received(1000, t0 + BODY_RECEIVE_WINDOW));
+        CHECK_FALSE(c.received(1, t0 + BODY_RECEIVE_WINDOW + 1ms));
+    }
+
+    SECTION("each window's worth of bytes extends the deadline from when it arrived") {
+        server::UploadClock c;
+        c.begin(t0);
+        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES, t0 + 3s));
+        CHECK(c.received(1, t0 + 3s + BODY_RECEIVE_WINDOW));
+        CHECK_FALSE(c.received(1, t0 + 3s + BODY_RECEIVE_WINDOW + 1ms));
+    }
+
+    SECTION("the bodies of one connection count together") {
+        // Two requests sharing a slow connection: neither alone delivers a window's worth, but
+        // together they do, so neither is cut off.
+        server::UploadClock c;
+        c.begin(t0);
+        c.begin(t0 + 1s);
+        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES / 2, t0 + 4s));
+        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES / 2, t0 + 5s));
+        CHECK(c.received(1, t0 + 5s + BODY_RECEIVE_WINDOW));
+        CHECK_FALSE(c.end());
+        CHECK(c.end());
+    }
+
+    SECTION("an idle connection starts a fresh window with its next body") {
+        server::UploadClock c;
+        c.begin(t0);
+        CHECK(c.end());
+        auto t1 = t0 + 60s;
+        c.begin(t1);
+        CHECK(c.received(1, t1 + BODY_RECEIVE_WINDOW));
+        CHECK_FALSE(c.received(1, t1 + BODY_RECEIVE_WINDOW + 1ms));
+    }
+}
+
 TEST_CASE("https backends", "[https]") {
     for (auto backend : server::available_https_backends()) {
         for (const auto& version : http_versions(backend)) {
@@ -293,6 +338,32 @@ TEST_CASE("https backends", "[https]") {
                             no_verify,
                             node.http_version);
                     CHECK(r.status_code == 413);
+                }
+
+                SECTION("a body trickled in too slowly is cut off") {
+                    // One byte every half second never goes quiet for long enough to trip an
+                    // inactivity timeout, but falls far short of the minimum upload rate. Depending
+                    // on the backend the client gets a 408, or (when the library's own timer gets
+                    // there first, or it cannot answer mid-upload) its connection dropped.
+                    auto started = std::chrono::steady_clock::now();
+                    auto r = cpr::Post(
+                            cpr::Url{node.url("/onion_req/v2")},
+                            cpr::ReadCallback{[&](char* buf, size_t& size, intptr_t) {
+                                // The client side gives up eventually, so that a backend that never
+                                // cuts it off fails the test rather than hanging it.
+                                if (std::chrono::steady_clock::now() - started > 30s)
+                                    return false;
+                                std::this_thread::sleep_for(500ms);
+                                buf[0] = 'x';
+                                size = 1;
+                                return true;
+                            }},
+                            no_verify,
+                            node.http_version);
+                    auto took = std::chrono::steady_clock::now() - started;
+                    CHECK((r.status_code == 408 || r.status_code == 0));
+                    CHECK(took >= server::BODY_RECEIVE_WINDOW);
+                    CHECK(took < server::BODY_RECEIVE_WINDOW + 6s);
                 }
 
                 SECTION("keep-alive") {

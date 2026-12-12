@@ -93,6 +93,53 @@ void HttpsRequest::set_remote(std::span<const uint8_t> raw) {
     }
 }
 
+void UploadClock::begin(clock::time_point now) {
+    if (arriving_++ == 0) {
+        deadline_ = now + BODY_RECEIVE_WINDOW;
+        window_bytes_ = 0;
+    }
+}
+
+bool UploadClock::end() {
+    if (arriving_ > 0)
+        --arriving_;
+    return arriving_ == 0;
+}
+
+bool UploadClock::received(size_t bytes, clock::time_point now) {
+    if (now > deadline_)
+        return false;
+    window_bytes_ += bytes;
+    if (window_bytes_ >= BODY_RECEIVE_WINDOW_BYTES) {
+        deadline_ = now + BODY_RECEIVE_WINDOW;
+        window_bytes_ = 0;
+    }
+    return true;
+}
+
+HttpsCall::BodyResult HttpsCall::append_body(std::string_view chunk) {
+    if (request.body.size() + chunk.size() > MAX_REQUEST_BODY_SIZE) {
+        // Only reachable without a (truthful) Content-Length, which on_headers() already checked.
+        log::warning(
+                logcat,
+                "Received HTTPS request from {} with too-large body (> {}), dropping",
+                request.remote_addr,
+                MAX_REQUEST_BODY_SIZE);
+        return BodyResult::too_large;
+    }
+    if (!upload_clock_->received(chunk.size())) {
+        log::warning(
+                logcat,
+                "Received HTTPS request from {} whose body arrived too slowly ({} bytes so far), "
+                "dropping",
+                request.remote_addr,
+                request.body.size());
+        return BodyResult::too_slow;
+    }
+    request.body += chunk;
+    return BodyResult::ok;
+}
+
 void HttpsCall::reply(rpc::Response response, bool force_close) {
     if (replied.exchange(true))
         return;
@@ -131,6 +178,12 @@ rpc::Response HTTPS::error_response(
 
 rpc::Response HTTPS::busy_response() {
     return error_response(http::SERVICE_UNAVAILABLE, "Server busy, try again later"sv);
+}
+
+rpc::Response HTTPS::body_rejected_response(HttpsCall::BodyResult why) {
+    if (why == HttpsCall::BodyResult::too_slow)
+        return rpc::Response{http::REQUEST_TIMEOUT, "Request body arrived too slowly"sv};
+    return rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv};
 }
 
 RenderedResponse HTTPS::render(const rpc::Response& res) const {
@@ -257,7 +310,7 @@ std::optional<HTTPS::Immediate> HTTPS::on_headers(HttpsRequest& req) {
                     length,
                     MAX_REQUEST_BODY_SIZE);
             return Immediate{
-                    rpc::Response{http::PAYLOAD_TOO_LARGE, "Request body too large"sv},
+                    body_rejected_response(HttpsCall::BodyResult::too_large),
                     /*force_close=*/true};
         }
     }

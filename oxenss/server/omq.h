@@ -2,9 +2,9 @@
 #include "mqbase.h"
 #include "../crypto/keys.h"
 
+#include <filesystem>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,7 +17,6 @@ namespace oxenss {
 
 namespace rpc {
     class RequestHandler;
-    class RateLimiter;
     struct OnionRequestMetadata;
     struct Response;
 }  // namespace rpc
@@ -55,33 +54,21 @@ class OMQ : public MQBase {
     // sn.ping - sent by SNs to ping each other.
     void handle_ping(oxenmq::Message& message);
 
-    /// storage.(whatever) -- client request handling.  These reply with [BODY] on success or
-    /// [CODE, BODY] on failure (where BODY typically is some sort of error message).
-    ///
-    /// The return value is either:
-    /// [VALUE] for a successful response
-    /// [ERRCODE, VALUE] for a failure.
-    ///
-    /// Successful responses will generally return VALUE as json, if the request was json (or
-    /// empty), or a bt-encoded dict if the request was bt-encoded.  Note that base64-encoded
-    /// values for json responses are raw byte values (*not* base64-encoded) when returning a
-    /// bt-encoded value.
-    ///
-    /// Failure responses are an HTTP error number and a plain text failure string.
-    ///
-    /// `forwarded` is set if this request was forwarded from another swarm member rather than
-    /// being direct from the client; the request is handled identically except that these
-    /// forwarded requests are not-reforwarded again, and the method name is prepended on the
-    /// argument list.
-    void handle_client_request(
-            std::string_view method, oxenmq::Message& message, bool forwarded = false);
-
-    void handle_get_logs(oxenmq::Message& message);
+    // Handles sn.storage_cc, which is a client request forwarded by a swarm member as two parts:
+    // the client method name and its request body.  Replies with [BODY] on success, or [CODE, BODY]
+    // on failure, where CODE is an HTTP status code and BODY is typically a plain-text error
+    // message. Forwarded requests are not forwarded again.
+    void handle_sn_storage_cc(oxenmq::Message& message);
 
     void handle_get_stats(oxenmq::Message& message);
 
-    // Access pubkeys for the 'service' command category (for access stats & logs), in binary.
-    std::unordered_set<std::string> stats_access_keys_;
+    // This is the path of the unix socket on which to accept local admin connections, or empty for
+    // no socket.
+    std::filesystem::path admin_socket_;
+
+    // Starts an oxenmq listener on `bind`, CURVE-encrypted or plain, and blocks until it is bound.
+    // Throws if the bind fails.
+    void listen(std::string bind, bool curve, oxenmq::OxenMQ::AllowFunc allow);
 
     // Connects (and blocks until connected) to oxend.  When this returns an oxend connection
     // will be available (and oxend_conn_ will be set to the connection id to reach it).  Throws
@@ -89,16 +76,16 @@ class OMQ : public MQBase {
     void connect_oxend(const oxenmq::address& oxend_rpc, const std::function<bool()>& keep_going);
 
   public:
-    OMQ(const crypto::x25519_keypair& keys,
-        std::span<const crypto::x25519_pubkey> stats_access_keys);
+    OMQ(const crypto::x25519_keypair& keys, std::filesystem::path admin_socket);
 
-    // Initialize oxenmq: connects to oxend, loads the initial state from it, then starts the
-    // oxenmq listener.  Blocks until done; `keep_going` is polled while waiting on oxend and a
-    // false return aborts startup with snode::startup_aborted.
+    // Initialize oxenmq: connects to oxend, loads the initial state from it, then starts the public
+    // oxenmq listener (unless the network has already reached snode::SN_QUIC_ONLY_HARDFORK), and
+    // the admin socket listener if one is configured.  Blocks until done;
+    // `keep_going` is polled while waiting on oxend and a false return aborts startup with
+    // snode::startup_aborted.
     void init(
             snode::ServiceNode* sn,
             rpc::RequestHandler* rh,
-            rpc::RateLimiter* rl,
             oxenmq::address oxend_rpc,
             const std::function<bool()>& keep_going);
 

@@ -168,8 +168,6 @@ class QUIC : public MQBase {
     size_t reach_ep_idx = 0;
     quic::opt::congestion_control congestion_control;
 
-    rpc::RequestHandler& request_handler;
-
     class QUICMonitors final : public Monitors {
         QUIC& quic_;
 

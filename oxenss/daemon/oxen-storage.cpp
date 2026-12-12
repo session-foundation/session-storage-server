@@ -172,12 +172,6 @@ int main(int argc, char* argv[]) {
     try {
         startup_keepalive keepalive;
 
-        std::vector<crypto::x25519_pubkey> stats_access_keys;
-        for (const auto& key : options.stats_access_keys) {
-            stats_access_keys.push_back(crypto::x25519_pubkey::from_hex(key));
-            log::info(logcat, "Stats access key: {}", key);
-        }
-
         keepalive.status("Fetching service node keys from oxend");
         const auto [l_keys, ed_keys, x_keys] =
                 rpc::get_sn_keys(options.oxend_omq_rpc, [] { return signalled == 0; });
@@ -214,7 +208,7 @@ int main(int argc, char* argv[]) {
 
         // Set up oxenmq now, but don't actually start it until after we set up the ServiceNode
         // instance (because ServiceNode and OxenmqServer reference each other).
-        auto oxenmq_server_ptr = std::make_unique<server::OMQ>(x_keys, stats_access_keys);
+        auto oxenmq_server_ptr = std::make_unique<server::OMQ>(x_keys, options.admin_socket);
         auto& oxenmq_server = *oxenmq_server_ptr;
 
         keepalive.status("Opening the database (a schema upgrade can take a few minutes)");
@@ -292,11 +286,9 @@ int main(int argc, char* argv[]) {
 
         keepalive.status("Waiting for oxend and the initial service node list");
         oxenmq_server.init(
-                &service_node,
-                &request_handler,
-                &rate_limiter,
-                oxenmq::address{options.oxend_omq_rpc},
-                [] { return signalled == 0; });
+                &service_node, &request_handler, oxenmq::address{options.oxend_omq_rpc}, [] {
+                    return signalled == 0;
+                });
 
         keepalive.status("Starting listeners");
         quic->startup_endpoint();

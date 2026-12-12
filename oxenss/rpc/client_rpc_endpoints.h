@@ -29,7 +29,8 @@ using namespace std::literals;
 //
 //   {"method": "<name>", "params": {...}}
 //
-// The OMQ "storage.whatever" endpoints, and as the final target of an onion request.
+// The same endpoints are reached over QUIC, as the final target of an onion request, and as
+// requests forwarded by swarm members (sn.storage_cc).
 
 /// Thrown when parsing parameters when we encounter missing required fields, invalid value
 /// types, etc.  `what()` is designed to be returned to the request initiator.

@@ -1,7 +1,7 @@
 #include <oxenss/rpc/rate_limiter.h>
 #include <oxenss/crypto/keys.h>
 
-#include <catch2/catch.hpp>
+#include <catch2/catch_test_macros.hpp>
 #include <oxenmq/oxenmq.h>
 
 #include <chrono>

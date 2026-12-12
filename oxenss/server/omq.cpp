@@ -5,7 +5,6 @@
 #include <oxenmq/connections.h>
 #include <oxenss/crypto/keys.h>
 #include <oxenss/logging/oxen_logger.h>
-#include <oxenss/rpc/rate_limiter.h>
 #include <oxenss/rpc/request_handler.h>
 #include <oxenss/snode/contacts.h>
 #include <oxenss/snode/service_node.h>
@@ -149,72 +148,44 @@ void OMQ::handle_get_stats(oxenmq::Message& message) {
     message.send_reply(payload);
 }
 
-void OMQ::handle_client_request(std::string_view method, oxenmq::Message& message, bool forwarded) {
-    log::debug(logcat, "Handling OMQ RPC request for {}", method);
-
-    const size_t full_size = forwarded ? 2 : 1;
-    const size_t empty_body = full_size - 1;
-    if (message.data.size() != empty_body && message.data.size() != full_size) {
+void OMQ::handle_sn_storage_cc(oxenmq::Message& message) {
+    if (message.data.size() != 2) {
         log::warning(
                 logcat,
-                "Invalid {}OMQ RPC request for {}: incorrect number of message parts ({})",
-                forwarded ? "forwarded " : "",
-                method,
+                "Invalid forwarded client request: incorrect number of message parts ({})",
                 message.data.size());
-        message.send_reply(
+        return message.send_reply(
                 fmt::to_string(http::BAD_REQUEST.first),
-                fmt::format(
-                        "Invalid request: expected {} message parts, received {}",
-                        full_size,
+                "Invalid request: expected 2 message parts, received {}"_format(
                         message.data.size()));
-        return;
     }
 
-    std::optional<oxen::quic::ipv6> remote_ip;
-    if (!forwarded) {
-        try {
-            // Currently oxenmq only listens for public client rpc on IPv4 public addresses, so if
-            // we get something else here we just reject the request.
-            oxen::quic::ipv4 ipv4{message.remote};
-            auto ipv4_hi = static_cast<uint16_t>(ipv4.addr >> 16);
-            auto ipv4_lo = static_cast<uint16_t>(ipv4.addr & 0xffff);
-            remote_ip.emplace(0, 0, 0, 0, 0, 0xffff, ipv4_hi, ipv4_lo);
-        } catch (const std::exception& e) {
-            log::warning(logcat, "Rejecting non-ipv4 OMQ RPC request from {}", message.remote);
-            message.send_reply(
-                    fmt::to_string(http::BAD_REQUEST.first),
-                    "Invalid request: non-forwarded OMQ client RPC requests are only permitted "
-                    "via IPv4");
-            return;
-        }
-    }
+    auto method = message.data[0];
+    log::debug(logcat, "Handling forwarded OMQ RPC request for {}", method);
 
-    [[maybe_unused]] bool found = handle_client_rpc(
+    bool found = handle_client_rpc(
             method,
-            message.data.size() == full_size ? message.data.back() : ""sv,
-            std::move(remote_ip),
+            message.data[1],
+            std::nullopt,
             [send = message.send_later()](http::response_code status, std::string_view body) {
                 if (status == http::OK)
                     send.reply(body);
                 else
                     send.reply(fmt::to_string(status.first), body);
             },
-            forwarded);
-
-    // This endpoint shouldn't have been registered at all if it isn't found in here
-    assert(found);
+            /*forwarded=*/true);
+    if (!found)
+        message.send_reply(
+                fmt::to_string(http::BAD_REQUEST.first),
+                "Unknown forwarded command {}"_format(method));
 }
 
-OMQ::OMQ(
-        const crypto::x25519_keypair& keys,
-        std::span<const crypto::x25519_pubkey> stats_access_keys) :
+OMQ::OMQ(const crypto::x25519_keypair& keys, std::filesystem::path admin_socket) :
         omq_{std::string{keys.pub.view()},
              std::string{keys.sec.view()},
              /*service_node=*/true,
-             /*sn_lookup=*/[this](auto pk) { return peer_lookup(pk); }} {
-    for (const auto& key : stats_access_keys)
-        stats_access_keys_.emplace(key.view());
-
+             /*sn_lookup=*/[this](auto pk) { return peer_lookup(pk); }},
+        admin_socket_{std::move(admin_socket)} {
     // clang-format off
 
     // Endpoints invoked by other SNs
@@ -223,10 +194,7 @@ OMQ::OMQ(
         .add_request_command("data", [this](auto& m) { handle_sn_data(m); })
         .add_request_command("ping", [this](auto& m) { handle_ping(m); })
         .add_request_command("onion_request", [this](auto& m) { handle_onion_request(m); })
-        .add_request_command("storage_cc", [this](auto& m) {
-            if (m.data.size() >= 2) return handle_client_request(m.data[0], m, true);
-            log::warning(logcat, "Invalid forwarded client request: incorrect number of message parts ({})",  m.data.size());
-        })
+        .add_request_command("storage_cc", [this](auto& m) { handle_sn_storage_cc(m); })
         ;
 
     // Incoming message batches (swarm dumps and deliveries) arriving over QUIC: each is up to a
@@ -245,14 +213,8 @@ OMQ::OMQ(
     // category.  This goes away with the oxenmq listener.
     omq_.add_category("bulkdata_omq", oxenmq::AuthLevel::basic, 1 /*reserved threads*/, 1000 /*max queue*/);
 
-    // storage.WHATEVER (e.g. storage.store, storage.retrieve, etc.) endpoints are invokable by
-    // anyone (i.e. clients) and have the same WHATEVER endpoints as the "method" values for the
-    // HTTPS /storage_rpc/v1 endpoint.
-    auto st_cat = omq_.add_category("storage", oxenmq::AuthLevel::none, 1 /*reserved threads*/, 200 /*max queue*/);
-    for (const auto& [name, _cb] : rpc::RequestHandler::client_rpc_endpoints)
-        st_cat.add_request_command(std::string{name}, [this, name=name](auto& m) { handle_client_request(name, m); });
-
-    // Endpoints invokable by a local admin
+    // The commands in this category can be invoked by admin connections, which means anything that
+    // connects to the admin socket.
     omq_.add_category("service", oxenmq::AuthLevel::admin)
         .add_request_command("get_stats", [this](auto& m) { handle_get_stats(m); })
         ;
@@ -405,7 +367,6 @@ std::optional<std::chrono::seconds> OMQ::oxend_top_block_age(
 void OMQ::init(
         snode::ServiceNode* sn,
         rpc::RequestHandler* rh,
-        rpc::RateLimiter* rl,
         oxenmq::address oxend_rpc,
         const std::function<bool()>& keep_going) {
     // Initialization happens in 3 steps:
@@ -415,7 +376,6 @@ void OMQ::init(
     assert(!service_node_);
     service_node_ = sn;
     request_handler_ = rh;
-    rate_limiter_ = rl;
     omq_.start();
     // Block until we are connected to oxend:
     connect_oxend(oxend_rpc, keep_going);
@@ -423,37 +383,60 @@ void OMQ::init(
     // Block until we get a block update from oxend:
     service_node_->on_oxend_connected(keep_going);
 
-    // start omq listener
-    const auto port = service_node_->own_address().omq_quic_port;
-    log::info(logcat, "Starting listening for OxenMQ connections on port {}", port);
-    auto omq_prom = std::make_shared<std::promise<void>>();
-    auto omq_future = omq_prom->get_future();
-    omq_.listen_curve(
-            fmt::format("tcp://0.0.0.0:{}", port),
-            [this](std::string_view /*addr*/, std::string_view pk, bool /*sn*/) {
-                return stats_access_keys_.contains(std::string{pk}) ? oxenmq::AuthLevel::admin
-                                                                    : oxenmq::AuthLevel::none;
-            },
-            [prom = std::move(omq_prom)](bool listen_success) {
-                if (listen_success)
-                    prom->set_value();
-                else {
-                    try {
-                        throw std::runtime_error{""};
-                    } catch (...) {
-                        prom->set_exception(std::current_exception());
-                    }
-                }
-            });
-    try {
-        omq_future.get();
-    } catch (const std::runtime_error&) {
-        auto msg = fmt::format("OxenMQ server failed to bind to port {}", port);
-        log::critical(logcat, "{}", msg);
-        throw std::runtime_error{msg};
+    // From SN_QUIC_ONLY_HARDFORK every node reaches every other over QUIC, so the public listener
+    // is only needed by a node that starts before that hard fork.  oxenmq cannot close a listener
+    // once it is open, so a node that is running when the hard fork arrives keeps its listener
+    // until it is restarted.
+    if (const auto hf = service_node_->hf(); hf >= snode::SN_QUIC_ONLY_HARDFORK)
+        log::info(
+                logcat,
+                "Not listening for OxenMQ connections: node-to-node traffic is QUIC-only from HF "
+                "{}.{}, and the network is at HF {}.{}",
+                snode::SN_QUIC_ONLY_HARDFORK.first,
+                snode::SN_QUIC_ONLY_HARDFORK.second,
+                hf.first,
+                hf.second);
+    else {
+        const auto port = service_node_->own_address().omq_quic_port;
+        log::info(logcat, "Starting listening for OxenMQ connections on port {}", port);
+        listen(fmt::format("tcp://0.0.0.0:{}", port),
+               /*curve=*/true,
+               // Nothing but other service nodes has any use for this listener (clients reach us
+               // over HTTPS or QUIC, and local admin access is through the admin socket), so a
+               // connection from any other key is refused outright.  oxenmq decides `sn` by
+               // looking up the connecting key in the active SN list that Contacts keeps current,
+               // which is already populated from oxend by the time we start listening.
+               [](std::string_view /*addr*/, std::string_view /*pk*/, bool sn) {
+                   return sn ? oxenmq::AuthLevel::none : oxenmq::AuthLevel::denied;
+               });
+    }
+
+    if (!admin_socket_.empty()) {
+        auto bind = "ipc://{}"_format(util::to_sv(admin_socket_.u8string()));
+        log::info(logcat, "Starting listening for OxenMQ admin connections on {}", bind);
+        // Every connection to the socket gets full admin access: who may connect is decided by
+        // the socket file's permissions.
+        listen(std::move(bind),
+               /*curve=*/false,
+               [](auto&&...) { return oxenmq::AuthLevel::admin; });
     }
 
     // The https server startup happens in main(), after we return
+}
+
+void OMQ::listen(std::string bind, bool curve, oxenmq::OxenMQ::AllowFunc allow) {
+    auto prom = std::make_shared<std::promise<bool>>();
+    auto fut = prom->get_future();
+    auto on_bind = [prom](bool success) { prom->set_value(success); };
+    if (curve)
+        omq_.listen_curve(bind, std::move(allow), std::move(on_bind));
+    else
+        omq_.listen_plain(bind, std::move(allow), std::move(on_bind));
+    if (!fut.get()) {
+        auto msg = "OxenMQ server failed to bind to {}"_format(bind);
+        log::critical(logcat, "{}", msg);
+        throw std::runtime_error{msg};
+    }
 }
 
 std::string OMQ::encode_onion_data(

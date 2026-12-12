@@ -2,7 +2,7 @@
 // parity: the same requests must produce the same status, headers and bodies whichever library is
 // underneath, so that switching backends at runtime is invisible to clients.
 
-#include <catch2/catch.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <oxenss/crypto/channel_encryption.hpp>
 #include <oxenss/crypto/keys.h>

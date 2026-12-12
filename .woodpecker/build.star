@@ -164,7 +164,7 @@ def main(ctx):
 
         linux("Debian (amd64)", "debian-sid", cmake = {"USE_LTO": True}),
         linux("Debian Debug (amd64)", "debian-sid", cmake = {"CMAKE_BUILD_TYPE": "Debug"}),
-        clang(19),
+        clang(23),
         linux("Debian stable (i386)", "debian-stable/i386", cmake = {"WARNINGS_AS_ERRORS": False}),
         linux("Ubuntu LTS (amd64)", "ubuntu-lts", setup = session_repo),
         linux("Ubuntu latest (amd64)", "ubuntu-rolling"),

@@ -278,11 +278,14 @@ parse_result parse_cli_args(int argc, char* argv[]) {
             "Skip the contacting of bootstrap seed nodes on startup (primarily for private node "
             "networks)");
     cli.add_option(
-               "--stats-access-key",
-               options.stats_access_keys,
-               "One or more public keys (x25519) that will be granted access to the "
-               "`get_stats` omq endpoint")
-            ->type_name("PUBKEY");
+               "--admin-socket",
+               options.admin_socket,
+               "Path of a unix socket on which to accept local OxenMQ connections with full admin "
+               "access (for example, for the `service.get_stats` endpoint).  Anything that can "
+               "connect to the socket gets that access, so who can is decided by the socket "
+               "file's permissions.  A relative path is relative to the data directory.  No "
+               "socket is opened if this is not given")
+            ->type_name("PATH");
     // Hidden (in the "" group): the production push server's key is built in on mainnet, so this
     // is only for test networks and push server development, not for node operators.
     cli.add_option(
@@ -307,6 +310,12 @@ parse_result parse_cli_args(int argc, char* argv[]) {
     } catch (const CLI::ParseError& e) {
         return cli.exit(e);
     }
+
+    // A relative admin socket path is taken relative to the data directory.  Left alone, it would
+    // be relative to the working directory, which under systemd is whatever the unit sets and when
+    // run by hand is wherever the daemon happened to be started.
+    if (!options.admin_socket.empty() && options.admin_socket.is_relative())
+        options.admin_socket = options.data_dir / options.admin_socket;
 
     return options;
 }

@@ -12,14 +12,9 @@ Usage:
   which is what Session clients use.
 
 - `py.test-3 --transport=quic` sends them over QUIC, which needs the `seshquic` Python bindings
-  from libquic's `python/` directory (`pip install --user .` there).
-
-- `py.test-3 --transport=omq` sends them over oxenmq instead.  This needs the
-  [oxenmq Python module](https://github.com/session-foundation/pyoxenmq), which you can build from
-  source or install as the python3-oxenmq deb package from https://deb.session.foundation.  The
-  bt-encoded batch test runs under oxenmq and QUIC, which carry bt bodies, and is skipped over
-  HTTPS.  The message monitoring tests run only under QUIC, the one transport that carries
-  monitoring.
+  from libquic's `python/` directory (`pip install --user .` there).  The bt-encoded batch test and
+  the message monitoring tests run only under QUIC, which carries bt bodies and monitoring; they
+  are skipped over HTTPS.
 
 - `--exclude=<ed25519 pubkey>` keeps the tests away from a particular node.
 

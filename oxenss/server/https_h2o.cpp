@@ -69,6 +69,14 @@ namespace {
                 impl{impl}, req{req}, conn_id{req->conn->id} {}
     };
 
+    // A response, and what render() made of it, kept in the request's memory pool for as long as
+    // the request lives, so that H2O can send the body and headers straight from it rather than
+    // from copies.
+    struct held_response {
+        rpc::Response response;
+        RenderedResponse rendered;
+    };
+
     struct h2o_call : HttpsCall {
         std::shared_ptr<request_state> state;
 
@@ -313,8 +321,16 @@ struct HTTPS_H2O::Impl {
 
     // Writes `response` as the response to `req`.  Loop thread only.
     void write(h2o_req_t* req, rpc::Response response, bool force_close) {
-        auto rendered = https.render(response);
+        auto* held = static_cast<held_response*>(
+                h2o_mem_alloc_shared(&req->pool, sizeof(held_response), [](void* p) {
+                    static_cast<held_response*>(p)->~held_response();
+                }));
+        new (held) held_response{std::move(response), {}};
+        held->rendered = https.render(held->response);
+        const auto& rendered = held->rendered;
+
         req->res.status = rendered.status.first;
+        // The reason has to be NUL-terminated, which the view need not be.
         req->res.reason =
                 h2o_strdup(&req->pool, rendered.status.second.data(), rendered.status.second.size())
                         .base;
@@ -323,22 +339,28 @@ struct HTTPS_H2O::Impl {
                 continue;
             auto lower = util::lowercase_ascii_string(name);
             auto lname = h2o_strdup(&req->pool, lower.data(), lower.size());
-            auto oname = h2o_strdup(&req->pool, name.data(), name.size());
-            auto val = h2o_strdup(&req->pool, value.data(), value.size());
             h2o_add_header_by_str(
                     &req->pool,
                     &req->res.headers,
                     lname.base,
                     lname.len,
                     1,
-                    oname.base,
-                    val.base,
-                    val.len);
+                    name.c_str(),
+                    value.data(),
+                    value.size());
         }
         if (force_close || https.closing())
             req->http1_is_persistent = 0;
         req->res.content_length = rendered.body.size();
-        h2o_send_inline(req, rendered.body.data(), rendered.body.size());
+
+        static h2o_generator_t generator{nullptr, nullptr};
+        h2o_start_response(req, &generator);
+        if (h2o_memis(req->input.method.base, req->input.method.len, H2O_STRLIT("HEAD"))) {
+            h2o_send(req, nullptr, 0, H2O_SEND_STATE_FINAL);
+        } else {
+            auto body = h2o_iovec_init(rendered.body.data(), rendered.body.size());
+            h2o_send(req, &body, 1, H2O_SEND_STATE_FINAL);
+        }
     }
 
     // Starts counting `state`'s body against its connection's upload clock.

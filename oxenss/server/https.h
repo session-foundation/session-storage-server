@@ -39,6 +39,19 @@ std::optional<HttpsBackend> parse_https_backend(std::string_view name);
 // The backends compiled into this binary.
 std::span<const HttpsBackend> available_https_backends();
 
+// The TLS 1.2 cipher list for the backends built on OpenSSL.  It is chosen for speed, not
+// strength: the client cannot verify our certificate, so the TLS layer protects nothing that the
+// payload's own encryption to our X25519 key does not already cover.  It only constrains TLS 1.2;
+// TLS 1.3 suites are set by SSL_CTX_set_ciphersuites, which neither backend calls.
+//
+// AES-256 is omitted as it is ~7% slower than AES-128 here for strength we have no use for.  Both
+// AES-128-GCM and ChaCha20 are offered because neither is faster in general: ChaCha20 wins on small
+// payloads and on clients without AES hardware, AES on larger ones.  The client should pick (no
+// SSL_OP_CIPHER_SERVER_PREFERENCE), since it is the side that knows whether it has AES
+// acceleration.
+inline constexpr const char* OPENSSL_TLS12_CIPHERS =
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305";
+
 // A request as seen by the backend-independent core: the backend fills in everything except
 // `body` when the request line and headers have arrived, then appends to `body` as it streams
 // in.

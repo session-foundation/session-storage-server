@@ -76,22 +76,12 @@ HTTPS_uWS::HTTPS_uWS(
     //   start()).
     // startup_promise_
 
-    // This list is chosen for speed, not strength: the client cannot verify our certificate, so
-    // the TLS layer protects nothing that the payload's own encryption to our X25519 key does not
-    // already cover.  It only constrains TLS 1.2 -- TLS 1.3 suites come from
-    // SSL_CTX_set_ciphersuites, which uSockets never calls.
-    //
-    // AES-256 is omitted as it is ~7% slower than AES-128 here for strength we have no use for.
-    // Both AES-128-GCM and ChaCha20 are offered because neither is faster in general: ChaCha20
-    // wins on small payloads and on clients without AES hardware, AES on larger ones.  uSockets
-    // sets no SSL_OP_CIPHER_SERVER_PREFERENCE, so the client picks -- which is what we want, since
-    // it is the side that knows whether it has AES acceleration.
-    static constexpr auto ciphers = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305";
-
+    // uSockets sets no SSL_OP_CIPHER_SERVER_PREFERENCE, so the client picks among these, as
+    // OPENSSL_TLS12_CIPHERS intends.
     uWS::SocketContextOptions https_opts{
             .key_file_name = ssl_key.c_str(),
             .cert_file_name = ssl_cert.c_str(),
-            .ssl_ciphers = ciphers};
+            .ssl_ciphers = OPENSSL_TLS12_CIPHERS};
 
     server_thread_ = std::thread{
             [this, bind = std::move(bind), &https_opts](

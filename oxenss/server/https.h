@@ -31,6 +31,7 @@ using namespace std::literals;
 enum class HttpsBackend {
     uwebsockets,
     microhttpd,
+    h2o,
 };
 
 std::string_view to_string(HttpsBackend b);

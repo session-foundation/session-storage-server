@@ -24,6 +24,9 @@
 #ifdef OXENSS_HTTPS_MICROHTTPD
 #include "https_mhd.h"
 #endif
+#ifdef OXENSS_HTTPS_H2O
+#include "https_h2o.h"
+#endif
 
 namespace oxenss::server {
 
@@ -39,6 +42,9 @@ namespace {
 #ifdef OXENSS_HTTPS_MICROHTTPD
             HttpsBackend::microhttpd,
 #endif
+#ifdef OXENSS_HTTPS_H2O
+            HttpsBackend::h2o,
+#endif
     };
 }  // namespace
 
@@ -46,6 +52,7 @@ std::string_view to_string(HttpsBackend b) {
     switch (b) {
         case HttpsBackend::uwebsockets: return "uwebsockets"sv;
         case HttpsBackend::microhttpd: return "microhttpd"sv;
+        case HttpsBackend::h2o: return "h2o"sv;
     }
     return "unknown"sv;
 }
@@ -55,6 +62,8 @@ std::optional<HttpsBackend> parse_https_backend(std::string_view name) {
         return HttpsBackend::uwebsockets;
     if (name == "microhttpd"sv || name == "mhd"sv)
         return HttpsBackend::microhttpd;
+    if (name == "h2o"sv)
+        return HttpsBackend::h2o;
     return std::nullopt;
 }
 
@@ -368,6 +377,13 @@ std::unique_ptr<HTTPS> make_https(
         case HttpsBackend::microhttpd:
 #ifdef OXENSS_HTTPS_MICROHTTPD
             return std::make_unique<HTTPS_MHD>(
+                    sn, rh, rl, std::move(bind), ssl_cert, ssl_key, std::move(legacy_keys));
+#else
+            break;
+#endif
+        case HttpsBackend::h2o:
+#ifdef OXENSS_HTTPS_H2O
+            return std::make_unique<HTTPS_H2O>(
                     sn, rh, rl, std::move(bind), ssl_cert, ssl_key, std::move(legacy_keys));
 #else
             break;

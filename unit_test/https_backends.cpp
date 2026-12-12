@@ -16,6 +16,7 @@
 #include <oxenss/version.h>
 
 #include <cpr/cpr.h>
+#include <curl/curl.h>
 #include <nlohmann/json.hpp>
 #include <oxenc/base64.h>
 #include <oxenc/hex.h>
@@ -144,9 +145,23 @@ struct test_node {
     }
 };
 
-// The HTTP versions each backend serves.
+// Whether the libcurl the tests are built against can speak HTTP/2 at all.  (A static build's
+// isn't: session-deps builds it without nghttp2.)  Without it, curl quietly falls back to HTTP/1.1.
+bool client_has_http2() {
+    return curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP2;
+}
+
+// The HTTP versions to test each backend over: every version it serves that the test client can
+// speak.
 std::vector<cpr::HttpVersion> http_versions(server::HttpsBackend backend) {
     std::vector<cpr::HttpVersion> versions{cpr::HttpVersion{cpr::HttpVersionCode::VERSION_1_1}};
+    if (backend == server::HttpsBackend::h2o) {
+        if (client_has_http2())
+            versions.emplace_back(cpr::HttpVersionCode::VERSION_2_0);
+        else
+            WARN("libcurl here has no HTTP/2 support; testing " << to_string(backend)
+                                                                << " over HTTP/1.1 only");
+    }
     return versions;
 }
 
@@ -353,6 +368,54 @@ TEST_CASE("https backend - uWebSockets drops work handed to it after shutdown", 
     bool ran = false;
     uws.run_on_loop([&ran] { ran = true; });
     CHECK_FALSE(ran);
+}
+
+#endif
+
+#ifdef OXENSS_HTTPS_H2O
+
+// A request still uploading its body when the server shuts down holds its connection open; H2O
+// must not wait on it forever, nor free the request while we still refer to it.  The client gets
+// a 503 (or its connection closed) once the shutdown grace period runs out.
+TEST_CASE("https backend - H2O shuts down with a request still uploading", "[https]") {
+    for (const auto& version : http_versions(server::HttpsBackend::h2o)) {
+        DYNAMIC_SECTION("over " << version_name(version)) {
+            test_node node{server::HttpsBackend::h2o};
+            node.http_version = version;
+
+            std::promise<void> uploading;
+            std::atomic<bool> stop{false};
+            std::thread client{[&] {
+                bool first = true;
+                auto r = cpr::Post(
+                        cpr::Url{node.url("/onion_req/v2")},
+                        cpr::ReadCallback{[&](char* buf, size_t& size, intptr_t) {
+                            if (first) {
+                                first = false;
+                                uploading.set_value();
+                            }
+                            if (stop)
+                                return false;
+                            std::this_thread::sleep_for(10ms);
+                            buf[0] = 'x';
+                            size = 1;
+                            return true;
+                        }},
+                        no_verify,
+                        node.http_version);
+                CHECK(r.status_code != 200);
+            }};
+
+            uploading.get_future().wait();
+            std::this_thread::sleep_for(200ms);
+            auto started = std::chrono::steady_clock::now();
+            node.https->shutdown(true);
+            auto took = std::chrono::steady_clock::now() - started;
+            stop = true;
+            client.join();
+            CHECK(took < 10s);
+        }
+    }
 }
 
 #endif
